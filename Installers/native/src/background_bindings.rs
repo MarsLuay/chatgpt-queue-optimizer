@@ -495,7 +495,7 @@ async function handleConversationCapacityRollover(tabId, job, waitResult = {}) {
     }
 
     jobs.transaction(job,12,0);
-    if (initialAction === 2) {
+    if (!job.rolloverNavigationStarted && !job.rolloverRebindApplied) {
         const rolloverContext = await captureRolloverContext(tabId, job);
         if (!owned()) return { action: 'return' };
         if (rolloverContext) jobs.transaction(job,0,0,{rolloverContext});
