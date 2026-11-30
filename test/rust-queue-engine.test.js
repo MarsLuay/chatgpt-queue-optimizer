@@ -53,7 +53,7 @@ test('Rust dispatcher retains legacy priority for every flag combination',{skip}
 test('native submission acknowledges only new matching turns or supported generation fallback', {skip}, async () => {
     const {instance} = await WebAssembly.instantiate(fs.readFileSync(wasmPath), {});
     const e = instance.exports;
-    assert.equal(e.cpo_queue_abi(), 45);
+    assert.equal(e.cpo_queue_abi(), 46);
     for (let flags = 0; flags < 32; flags++) {
         const expected = flags & 1 ? ((flags & 14) === 10 ? 1 : 0) : (flags & 16 ? 2 : 0);
         assert.equal(e.cpo_submission_ack(flags), expected);
@@ -1008,6 +1008,13 @@ test('hot-path selective reads and native poll admission avoid full queue copies
     const lease=jobs.waitControl(job,0,0,0,0,1000);
     assert.equal(jobs.pollAdmit(job,lease,0,1100,1000,10000,20000,5000),0);
     assert.equal(jobs.pollAdmit(job,lease,0,1200,1000,10000,20000,5000),5);
+    const observer=1<<17,unchanged=1<<16;
+    assert.equal(jobs.waitControl(job,lease,10,32|observer,1000,1200),1000);
+    assert.equal(jobs.waitControl(job,lease,10,32|observer|unchanged,1000,1200),2000);
+    assert.equal(jobs.waitControl(job,lease,11,0,1000,1200),150);
+    assert.equal(jobs.waitControl(job,lease,10,4|observer|unchanged,1000,1200),1000);
+    assert.equal(jobs.waitControl(job,lease,11,0,1000,1200),900);
+    assert.equal(jobs.waitControl(job,lease+1,11,0,1000,1200),null);
     jobs.waitControl(job,lease,2);
     assert.equal(jobs.pollAdmit(job,lease,0,12000,1000,10000,20000,5000),3);
     jobs.delete(7);assert.equal(jobs.pollAdmit(job,lease,0,1200,1000,10000,20000,5000),1);

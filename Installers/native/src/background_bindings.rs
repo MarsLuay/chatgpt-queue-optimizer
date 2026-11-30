@@ -2696,7 +2696,11 @@ async function waitForTabResponse(tabId, context = {}) {
             if(job!==liveJob){resolve({ok:false,error:'Queue ownership changed or native wait unavailable.',details:{failureClass:'user-stop'}});return;}
             const pollFlags=(Number(unlimited)<<2)|(Number(queueSettings.queueDeepResearchAware)<<3);
             const gate=jobs.pollAdmit(liveJob,lease,pollFlags,Date.now(),startedAt,ordinaryMaxWaitMs,deepResearchMaxWaitMs,deepResearchStaleMs);
-            if(gate===5){schedule(checkIntervalMs);return;}
+            if(gate===5){
+                checkInterval=setTimeout(()=>{checkInterval=null;nextDue=Infinity;pollGeneration();},checkIntervalMs);
+                nextDue=Date.now()+checkIntervalMs;
+                return;
+            }
             if(gate==null){resolve({ok:false,error:'Native response poll admission unavailable.',details:{failureClass:'non-retryable'}});return;}
             if(gate===1||gate===2){
                 resolve({ok:false,error:gate===1?'Queue was stopped.':'Queue was paused.',

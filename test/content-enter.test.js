@@ -1500,13 +1500,15 @@ test('queue polling prefers the native versioned browser observation snapshot', 
     generation: { generating: true },
     responseState: { phase: 'active' }
   };
-  let calls = 0;
+  let calls = 0, wake;
+  optimizer.extensionActive = false;
   optimizer.provider = {
     getBrowserObservationSnapshot(_document, binding) {
       calls++;
       assert.equal(binding.userTurnId, 'snapshot-user');
       return observation;
     },
+    armBrowserObservationWake(callback) { wake = callback; return true; },
     getCommandResponseState() {
       throw new Error('legacy response extraction should not run');
     }
@@ -1514,14 +1516,18 @@ test('queue polling prefers the native versioned browser observation snapshot', 
   let result;
   optimizer.handleMessage({
     type: 'CHECK_GENERATION_STATE',
-    commandBinding: { userTurnId: 'snapshot-user' }
+    commandBinding: { userTurnId: 'snapshot-user' },
+    observationWakeToken: 'lease-test'
   }, null, response => { result = response; });
   assert.equal(calls, 1);
   assert.deepEqual(result, {
     state: observation.generation,
     responseState: observation.responseState,
-    observation
+    observation,
+    observationWakeArmed: true
   });
+  assert.equal(typeof wake, 'function');
+  wake(); // disabled extension must not send a notification
 });
 
 test('optimizer refresh scans the message list only once when selecting its container', async () => {
