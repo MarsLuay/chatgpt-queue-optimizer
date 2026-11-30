@@ -762,6 +762,25 @@ function createTestDoc({ turns = [], alertNodes = [], buttons = [], extraNodes =
         docRoot.appendChild(node);
     }
 
+    // Native message discovery walks text nodes through the browser document.
+    // Model that API for the lightweight DOM fixture instead of silently
+    // disabling the Rust discovery path in adapter tests.
+    docRoot.createTreeWalker = (root) => {
+        const nodes = [];
+        const visit = (node) => {
+            if (!node) return;
+            const value = typeof node.textContent === 'string' ? node.textContent : '';
+            if (value) nodes.push({
+                length: value.length,
+                substringData(start, length) { return value.slice(start, start + length); }
+            });
+            for (const child of node.children || []) visit(child);
+        };
+        visit(root);
+        let index = 0;
+        return { nextNode() { return nodes[index++] || null; } };
+    };
+
     return {
         MockElement: MockTestElement,
         doc: docRoot
