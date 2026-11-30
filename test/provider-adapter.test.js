@@ -1295,6 +1295,41 @@ test('ChatGPT generation state ignores historical turn phrases and reports unkno
     assert.equal(currentError.matchedSignals.retry, 'retryButton.latestTurn');
 });
 
+test('ChatGPT adapter builds a compact native browser observation snapshot', () => {
+    const chatgpt = getProvider('chatgpt');
+    const user = new MockTestElement('article', {
+        'data-testid': 'conversation-turn-1',
+        'data-message-id': 'user-snapshot',
+        'data-message-author-role': 'user'
+    }, 'Run the queued command');
+    const assistant = new MockTestElement('article', {
+        'data-testid': 'conversation-turn-2',
+        'data-message-id': 'assistant-snapshot',
+        'data-message-author-role': 'assistant'
+    }, 'Private assistant response body');
+    const status = new MockTestElement('div', { role: 'status' }, 'Deep research is searching the web');
+    const stop = new MockTestElement('button', { 'data-testid': 'stop-button' }, 'Stop');
+    const { doc } = createTestDoc({ turns: [user, assistant], extraNodes: [status, stop] });
+    doc.defaultView = { location: { href: 'https://chatgpt.com/c/observation-snapshot' } };
+
+    const snapshot = chatgpt.getBrowserObservationSnapshot(doc, {
+        userTurnId: 'user-snapshot',
+        commandFingerprint: ''
+    });
+    assert.equal(snapshot.schemaVersion, 1);
+    assert.equal(snapshot.provider, 'chatgpt');
+    assert.equal(snapshot.conversationId, 'observation-snapshot');
+    assert.equal(snapshot.generation.generating, true);
+    assert.equal(snapshot.generation.deepResearchActive, true);
+    assert.equal(snapshot.generation.matchedSignals.stopButton, 'button[data-testid="stop-button"]');
+    assert.equal(snapshot.responseState.phase, 'active');
+    assert.equal(snapshot.responseState.source, 'deep-research');
+    assert.equal(snapshot.responseState.userTurnId, 'user-snapshot');
+    assert.equal(snapshot.responseState.assistantTurnId, 'assistant-snapshot');
+    assert.equal(snapshot.turns.latestAssistantTurnId, 'assistant-snapshot');
+    assert.equal(JSON.stringify(snapshot).includes('Private assistant response body'), false);
+});
+
 test('ChatGPTAdapter detects and clicks retry / regenerate button', () => {
     const chatgpt = getProvider('chatgpt');
     const { MockElement, doc } = createTestDoc();

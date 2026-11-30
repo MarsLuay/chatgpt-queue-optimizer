@@ -1555,10 +1555,12 @@ const HOST:&str=r####"(() => {
         getBrowserObservationSnapshot(doc = (typeof document !== 'undefined' ? document : null), binding = {}) {
             if(!doc)return null;
             const turns=this.getConversationTurns(doc);
-            const observed=requireNative(this._nativeLifecycle?.providerObserveGeneration(this,doc,turns));
-            const rows=requireNative(this._nativeLifecycle?.providerScanTurns(this,turns,'','',false));
+            const observed=this._nativeLifecycle?.providerObserveGeneration(this,doc,turns);
+            if(!observed)return null;
+            const rows=this._nativeLifecycle?.providerScanTurns(this,turns,'','',false);
+            if(!rows)return null;
             const identity=this.getConversationIdentity(doc.defaultView?.location||(typeof location!=='undefined'?location:''));
-            const snapshot=requireNative(globalThis.CpoQueueEngine?.responseObservation(3,[
+            const snapshot=globalThis.CpoQueueEngine?.responseObservation(3,[
                 1,1,observed.flags,observed.statusRaw,observed.alerts,
                 observed.signals.stopButton||'',observed.signals.streaming||'',observed.signals.status||'',
                 observed.signals.spinner||'',observed.signals.alert||'',observed.signals.retry||'',
@@ -1566,6 +1568,7 @@ const HOST:&str=r####"(() => {
                 binding.userTurnId||'',binding.assistantTurnId||'',binding.conversationId||'',
                 identity?.conversationId||'',binding.commandFingerprint||'',0,rows.length,...rows.flat()
             ]));
+            if(!snapshot)return null;
             const url=doc.defaultView?.location?.href||(typeof location!=='undefined'?location.href:'');
             return {...snapshot,capturedAt:Date.now(),conversationId:identity?.conversationId||null,
                 conversationKey:identity?.key||'',generation:{...snapshot.generation,url,title:doc.title||''}};
