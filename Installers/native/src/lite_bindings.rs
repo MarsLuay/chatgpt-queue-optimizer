@@ -27,6 +27,7 @@ const HOST: &str = r####"(() => {
     const requestedChat = navigation.get('conversation');
     let enabled = false;
     let busy = false;
+    let usageTimer = null;
 
     function status(message) {
         el('status').textContent = message;
@@ -112,6 +113,7 @@ const HOST: &str = r####"(() => {
         if (saved.some(row => row.url === previous)) conversation.value = previous;
         else if(routed)conversation.value=routed.url;
         await renderJobs();
+        await renderUsage();
     }
 
     async function renderJobs() {
@@ -144,6 +146,203 @@ const HOST: &str = r####"(() => {
                 row.append(button);
             }
             jobs.append(row);
+        }
+    }
+
+    function isChatGPTSiteTab(tab, store) {
+        if (!tab || tab.incognito || tab.discarded || tab.status !== 'complete' || storeOf(tab) !== store) return false;
+        try {
+            const url = new URL(tab.url || '');
+            return url.protocol === 'https:' && !url.port && engine.providerHost(url.hostname) === 1;
+        } catch { return false; }
+    }
+
+    async function readChatGPTUsageInPage() {
+        try {
+            const response = await fetch(new URL('/backend-api/wham/usage', location.origin).href, {
+                method: 'GET',
+                credentials: 'include',
+                cache: 'no-store',
+                headers: { accept: 'application/json' }
+            });
+            if (!response.ok) return { ok: false, status: response.status };
+            const data = await response.json();
+            const rate = data?.rate_limit || data?.rateLimit || {};
+            const project = window => {
+                if (!window || typeof window !== 'object') return null;
+                return {
+                    usedPercent: window.used_percent ?? window.usedPercent ?? window.used_percentage ?? null,
+                    resetAt: window.reset_at ?? window.resetAt ?? null,
+                    resetAfterSeconds: window.reset_after_seconds ?? window.resetAfterSeconds ?? null,
+                    windowSeconds: window.limit_window_seconds ?? window.window_seconds ?? window.duration_seconds ?? null,
+                    used: window.used ?? null,
+                    limit: window.limit ?? null
+                };
+            };
+            return {
+                ok: true,
+                planType: data?.plan_type ?? data?.plan?.type ?? null,
+                messageCap: rate.message_cap ?? data?.message_cap ?? null,
+                primary: project(rate.primary_window ?? rate.primaryWindow),
+                secondary: project(rate.secondary_window ?? rate.secondaryWindow)
+            };
+        } catch (error) {
+            return { ok: false, error: String(error?.message || error) };
+        }
+    }
+
+    function usageResetTimestamp(window) {
+        if (window?.resetAt != null) {
+            const raw = window.resetAt;
+            if (typeof raw === 'string' && !/^\d+(?:\.\d+)?$/.test(raw)) {
+                const parsed = Date.parse(raw);
+                if (Number.isFinite(parsed)) return parsed;
+            }
+            const numeric = Number(raw);
+            if (Number.isFinite(numeric)) return numeric < 1000000000000 ? numeric * 1000 : numeric;
+        }
+        if (window?.resetAfterSeconds != null) {
+            const seconds = Number(window.resetAfterSeconds);
+            if (Number.isFinite(seconds)) return Date.now() + Math.max(0, seconds) * 1000;
+        }
+        return null;
+    }
+
+    function normalizeUsageWindow(raw, fallbackLabel) {
+        if (!raw || typeof raw !== 'object') return null;
+        let usedPercent = raw.usedPercent == null ? null : Number(raw.usedPercent);
+        if (!Number.isFinite(usedPercent)) {
+            const used = Number(raw.used);
+            const limit = Number(raw.limit);
+            usedPercent = Number.isFinite(used) && Number.isFinite(limit) && limit > 0
+                ? used / limit * 100 : null;
+        }
+        if (usedPercent != null && Number.isFinite(usedPercent)) {
+            usedPercent = Math.max(0, Math.min(100, usedPercent));
+        } else {
+            usedPercent = null;
+        }
+        const duration = raw.windowSeconds == null ? null : Number(raw.windowSeconds);
+        const label = Number.isFinite(duration) && duration > 12 * 60 * 60
+            ? 'Weekly window'
+            : Number.isFinite(duration) && duration > 0
+                ? '5-hour window'
+                : fallbackLabel;
+        return { label, usedPercent, resetAt: usageResetTimestamp(raw) };
+    }
+
+    function formatUsageDuration(milliseconds) {
+        const seconds = Math.max(0, Math.ceil(milliseconds / 1000));
+        const days = Math.floor(seconds / 86400);
+        const hours = Math.floor((seconds % 86400) / 3600);
+        const minutes = Math.floor((seconds % 3600) / 60);
+        return [days ? days + 'd' : '', hours ? hours + 'h' : '', minutes + 'm']
+            .filter(Boolean).join(' ');
+    }
+
+    function updateUsageCountdowns() {
+        for (const node of el('usage-windows').querySelectorAll('[data-reset-at]')) {
+            const resetAt = Number(node.getAttribute('data-reset-at'));
+            if (!Number.isFinite(resetAt)) continue;
+            const remaining = resetAt - Date.now();
+            const countdown = remaining <= 0 ? 'Reset time reached' : 'Resets in ' + formatUsageDuration(remaining);
+            node.textContent = countdown + ' · ' + new Date(resetAt).toLocaleString();
+        }
+    }
+
+    function createUsageCard(label, window) {
+        const card = document.createElement('article');
+        card.className = 'usage-card';
+        const heading = document.createElement('h3');
+        heading.textContent = window?.label || label;
+        card.appendChild(heading);
+        if (!window) {
+            const unavailable = document.createElement('p');
+            unavailable.className = 'usage-muted';
+            unavailable.textContent = 'This window was not returned by ChatGPT for this session.';
+            card.appendChild(unavailable);
+            return card;
+        }
+        if (window.usedPercent != null) {
+            const progress = document.createElement('progress');
+            progress.max = 100;
+            progress.value = window.usedPercent;
+            card.appendChild(progress);
+            const usage = document.createElement('p');
+            usage.textContent = window.usedPercent.toFixed(1) + '% used · ' + (100 - window.usedPercent).toFixed(1) + '% remaining';
+            card.appendChild(usage);
+        } else {
+            const unavailable = document.createElement('p');
+            unavailable.className = 'usage-muted';
+            unavailable.textContent = 'Usage percentage unavailable.';
+            card.appendChild(unavailable);
+        }
+        const reset = document.createElement('p');
+        reset.className = 'usage-muted';
+        if (window.resetAt != null) {
+            reset.setAttribute('data-reset-at', String(window.resetAt));
+            reset.textContent = 'Calculating reset time…';
+        } else {
+            reset.textContent = 'Reset timestamp unavailable.';
+        }
+        card.appendChild(reset);
+        return card;
+    }
+
+    async function renderUsage() {
+        const store = account.value;
+        const host = el('usage-windows');
+        const info = el('usage-status');
+        host.replaceChildren();
+        if (usageTimer) clearInterval(usageTimer);
+        usageTimer = null;
+        if (!enabled) {
+            info.textContent = 'Enable the extension to load account usage.';
+            return;
+        }
+        try {
+            const all = await tabs();
+            if (account.value !== store) return;
+            const candidates = all.filter(tab => isChatGPTSiteTab(tab, store));
+            const tab = candidates.find(candidate => candidate.active) || candidates[0];
+            if (!tab) {
+                info.textContent = 'Open ChatGPT in this account, then refresh usage. Lite cannot read another Firefox container’s session.';
+                return;
+            }
+            info.textContent = 'Reading usage from ' + (tab.title || 'ChatGPT') + '…';
+            const injected = await globalThis.CpoBrowserApi.inject({
+                target: { tabId: tab.id },
+                func: readChatGPTUsageInPage
+            });
+            if (account.value !== store) return;
+            const first = Array.isArray(injected) ? injected[0] : injected;
+            const result = first && typeof first === 'object' &&
+                Object.prototype.hasOwnProperty.call(first, 'result') ? first.result : first;
+            if (!result?.ok) {
+                info.textContent = result?.status
+                    ? 'ChatGPT usage request returned HTTP ' + result.status + '. Confirm that this account is signed in.'
+                    : 'Could not read ChatGPT usage: ' + (result?.error || 'the usage endpoint was unavailable.');
+                return;
+            }
+            const current = await invoke('tabGet', tab.id);
+            if (!current || current.incognito || storeOf(current) !== store || current.url !== tab.url) {
+                info.textContent = 'The ChatGPT tab changed while usage was loading. Refresh and try again.';
+                return;
+            }
+            const primary = normalizeUsageWindow(result.primary, '5-hour window');
+            const secondary = normalizeUsageWindow(result.secondary, 'Weekly window');
+            host.appendChild(createUsageCard('5-hour window', primary));
+            host.appendChild(createUsageCard('Weekly window', secondary));
+            const details = [];
+            if (result.planType) details.push('Plan: ' + result.planType);
+            const cap = Number(result.messageCap);
+            if (result.messageCap != null && Number.isFinite(cap)) details.push('Message cap: ' + cap);
+            details.push('Updated ' + new Date().toLocaleTimeString());
+            info.textContent = details.join(' · ');
+            updateUsageCountdowns();
+            usageTimer = setInterval(updateUsageCountdowns, 1000);
+        } catch (error) {
+            info.textContent = 'Could not load usage: ' + (error?.message || error);
         }
     }
 
@@ -276,7 +475,11 @@ const HOST: &str = r####"(() => {
     function applyPreference(value) {
         enabled = engine.extensionAllowed(value);
         workspace.disabled = !enabled || busy;
-        if (!enabled) status('Extension off. Turn it on from the extension popup.');
+        if (!enabled) {
+            status('Extension off. Turn it on from the extension popup.');
+            if (usageTimer) clearInterval(usageTimer);
+            usageTimer = null;
+        }
     }
 
     async function run(effect) {
@@ -297,10 +500,11 @@ const HOST: &str = r####"(() => {
         applyPreference(await engine.readExtensionPreference());
         await refreshAccounts();
         await render();
-        el('home').onclick = () => run(() => createTab('https://chatgpt.com/',true,account.value));
+        el('home').onclick = () => run(async () => { await createTab('https://chatgpt.com/',true,account.value); status('Opened ChatGPT. Refresh usage after the page loads.'); });
         el('refresh').onclick = () => run(importHistory);
-        el('open').onclick = () => run(() => openConversation(true));
+        el('open').onclick = () => run(async () => { await openConversation(true); await renderUsage(); });
         el('unload').onclick = () => run(unload);
+        el('usage-refresh').onclick = () => run(renderUsage);
         account.onchange = () => run(render);
         el('queue').onsubmit = event => { event.preventDefault(); run(enqueue); };
         chrome.storage.onChanged.addListener((changes, area) => {

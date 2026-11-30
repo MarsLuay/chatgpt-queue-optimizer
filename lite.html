@@ -13,6 +13,15 @@
         .actions { display: flex; flex-wrap: wrap; gap: .5rem; }
         textarea { resize: vertical; }
         p { line-height: 1.5; }
+        h2 { margin: 0; font-size: 1rem; }
+        .usage-panel { display: grid; gap: .75rem; padding: 1rem; border: 1px solid rgba(128,128,128,.35); border-radius: 12px; }
+        .usage-header { display: flex; align-items: center; justify-content: space-between; gap: .75rem; }
+        .usage-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr)); gap: .75rem; }
+        .usage-card { display: grid; gap: .4rem; min-width: 0; padding: .8rem; border: 1px solid rgba(128,128,128,.3); border-radius: 10px; }
+        .usage-card h3 { margin: 0; font-size: .95rem; }
+        .usage-card p { margin: .2rem 0; }
+        .usage-card progress { width: 100%; height: .7rem; }
+        .usage-muted { opacity: .72; font-size: .88rem; }
     </style>
 </head>
 <body>
@@ -30,6 +39,14 @@
         <div class="actions">
             <button id="open">Open conversation</button>
         </div>
+        <section id="usage" class="usage-panel" aria-label="ChatGPT usage">
+            <div class="usage-header">
+                <h2>Account usage</h2>
+                <button id="usage-refresh" type="button">Refresh usage</button>
+            </div>
+            <p id="usage-status" role="status">Open ChatGPT in this account to load usage.</p>
+            <div id="usage-windows" class="usage-grid"></div>
+        </section>
         <form id="queue">
             <label>Prompts <textarea id="prompts" rows="5" required placeholder="Separate prompts with a line containing only ---"></textarea></label>
             <p><button type="submit">Add to queue</button></p>
