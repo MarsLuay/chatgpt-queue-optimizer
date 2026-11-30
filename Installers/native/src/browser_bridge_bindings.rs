@@ -1484,7 +1484,7 @@ const HOST:&str=r####"(() => {
                     if(inObservationScope(node,true))return true;
                 }
             }
-            if(record.type==='attributes'&&['data-testid','data-message-author-role','data-message-id'].includes(record.attributeName)){
+            if(record.type==='attributes'&&['class','data-testid','data-message-author-role','data-message-id','data-message-streaming','data-is-streaming','aria-label','aria-live','aria-hidden','role','hidden','disabled','data-state','data-status'].includes(record.attributeName)){
                 return !isExcluded(target);
             }
             return false;

@@ -1405,11 +1405,17 @@ test('browser observations reuse clean snapshots and invalidate only the changed
     assert.equal(userReads, 1);
     assert.equal(assistantReads, 2, 'status-only changes do not invalidate turn metadata');
 
+    status.attributes.delete('role');
+    observer.emit([{ type: 'attributes', attributeName: 'role', target: status }]);
+    const roleChanged = adapter.getBrowserObservationSnapshot(doc, binding);
+    assert.notEqual(roleChanged, fourth);
+    assert.equal(roleChanged.revision, 3, 'removing a generation marker invalidates the snapshot');
+
     const overlay = new MockTestElement('div', { id: 'cpo-root' });
     observer.emit([{ type: 'childList', target: doc, addedNodes: [overlay], removedNodes: [] }]);
-    assert.equal(adapter.getBrowserObservationSnapshot(doc, binding), fourth,
+    assert.equal(adapter.getBrowserObservationSnapshot(doc, binding), roleChanged,
         'extension-owned overlay changes do not invalidate browser observations');
-    assert.equal(generationScans, 3);
+    assert.equal(generationScans, 4);
 
     const nextUser = new MockTestElement('article', {
         'data-testid': 'conversation-turn-3',
@@ -1420,10 +1426,10 @@ test('browser observations reuse clean snapshots and invalidate only the changed
     observer.emit([{ type: 'childList', target: doc, addedNodes: [nextUser], removedNodes: [] }]);
     const fifth = adapter.getBrowserObservationSnapshot(doc, binding);
     assert.notEqual(fifth, fourth);
-    assert.equal(fifth.revision, 3);
+    assert.equal(fifth.revision, 4);
     assert.equal(fifth.turns.latestUserTurnId, 'user-next');
-    assert.equal(generationScans, 4);
-    assert.equal(turnScans, 4);
+    assert.equal(generationScans, 5);
+    assert.equal(turnScans, 5);
     assert.equal(userReads, 2, 'a structural conversation change resets the bounded turn cache');
     assert.equal(assistantReads, 3);
 
