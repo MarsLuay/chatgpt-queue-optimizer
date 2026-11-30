@@ -114,7 +114,10 @@ const HOST:&str=r####"(() => {
         });
         try {
           const value=await engine.readExtensionPreference();
-          if(!changed)await this.applyExtensionPreference(value);
+          if(!changed){
+            if(engine.extensionAllowed(value)&&await this.redirectToLite(engine))return;
+            await this.applyExtensionPreference(value);
+          }
         } catch (error) {
           console.warn('CPO: Could not read extension setting.',error);
         }
@@ -151,6 +154,16 @@ const HOST:&str=r####"(() => {
 
         });
       }
+    }
+
+    async redirectToLite(engine) {
+      const url=typeof location==='undefined'?null:new URL(location.href);
+      const provider=url?.protocol==='https:'?engine.providerHost(url.hostname):0;
+      const route=provider===1?engine.providerRoute(1,url.pathname):null;
+      const flags=facts(route?.type==='new'||route?.type==='existing',window.top===window,
+        url?.searchParams.get('cpo-full-site')==='1');
+      if(engine.call('cpo_lite_redirect',[flags])!==1)return false;
+      return (await globalThis.CpoBrowserApi.invoke('runtimeSend',{action:'openLiteForNavigation'}).catch(()=>null))?.redirected===true;
     }
 
     async applyExtensionPreference(value) {

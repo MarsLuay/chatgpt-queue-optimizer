@@ -80,7 +80,31 @@ function isIdleDiscardCandidate(tab, minutes, now = Date.now()) {
     return native === 1;
 }
 
-// Explicit user request from the extension's local reader, not from a web page.
+async function openLiteForNavigation(sender) {
+    const engine=globalThis.CpoQueueEngine;
+    const tabId=sender.tab?.id;
+    if(sender.frameId!==0||!Number.isSafeInteger(tabId)||sender.tab?.incognito)return {redirected:false};
+    const url=new URL(sender.url);
+    const provider=url.protocol==='https:'?engine.providerHost(url.hostname):0;
+    const route=provider===1?engine.providerRoute(1,url.pathname):null;
+    const flags=Number(route?.type==='new'||route?.type==='existing')|2|
+        (Number(url.searchParams.get('cpo-full-site')==='1')<<2);
+    if(engine.call('cpo_lite_redirect',[flags])!==1||jobs.has(tabId))return {redirected:false};
+    const [stored,scheduled]=await Promise.all([readLocalStorage([QUEUE_DURABLE_STATE_KEY]),readScheduledMessages()]);
+    const hasWork=jobs.has(tabId)||!!stored[QUEUE_DURABLE_STATE_KEY]?.[tabId]||
+        scheduled.some(item=>Number(item.tabId)===tabId&&(item.status==='pending'||item.status==='firing'));
+    if(engine.call('cpo_lite_redirect',[flags|(Number(hasWork)<<3)])!==1)return {redirected:false};
+    const tab=await getTab(tabId);
+    if(tab?.url!==sender.url||(tab.pendingUrl&&tab.pendingUrl!==sender.url)||
+        tab.incognito||jobs.has(tabId)||!await extensionAllowed())return {redirected:false};
+    const destination=new URL(chrome.runtime.getURL('lite.html'));
+    if(tab.cookieStoreId)destination.searchParams.set('account',tab.cookieStoreId);
+    if(route.type==='existing')destination.searchParams.set('conversation',url.pathname);
+    await globalThis.CpoBrowserApi.invoke('tabUpdate',tabId,{url:destination.href});
+    return {redirected:true};
+}
+
+// Explicit request from an extension workspace.
 async function discardHistorySource(request, sender) {
     const page=sender?.url?.split('?')[0];
     if (page !== chrome.runtime.getURL('history-viewer.html') &&
@@ -612,6 +636,10 @@ globalThis.CpoBrowserApi.listen(
         }
         if (ready && !await extensionAllowed(1,code)) {
             sendResponse({ok:false,error:'The extension is turned off.'});
+            return true;
+        }
+        if (code === 17) {
+            sendResponse(await openLiteForNavigation(sender).catch(()=>({redirected:false})));
             return true;
         }
         if (code === 1) {

@@ -22,9 +22,23 @@ pub extern "C" fn cpo_lite_limit(kind: u32) -> u32 {
     }
 }
 
+/// Redirect a supported ChatGPT route in a top-level public tab unless
+/// the user opened the full site explicitly or the tab owns queue work.
+#[no_mangle]
+pub extern "C" fn cpo_lite_redirect(flags: u32) -> u32 {
+    u32::from(flags & 0b1111 == 0b0011)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redirect_preserves_full_site_and_queue_tabs() {
+        for flags in 0..16 {
+            assert_eq!(cpo_lite_redirect(flags), u32::from(flags == 3));
+        }
+    }
 
     #[test]
     fn submission_requires_a_live_conversation_in_the_selected_account() {

@@ -23,6 +23,8 @@ const HOST: &str = r####"(() => {
     const namespace = 'liteConversations:';
     const accountKey = 'liteAccounts';
     const markerKey = tabId => 'liteManagedTab:' + tabId;
+    const navigation = new URLSearchParams(window.location.search);
+    const requestedChat = navigation.get('conversation');
     let enabled = false;
     let busy = false;
 
@@ -58,7 +60,9 @@ const HOST: &str = r####"(() => {
     }
 
     function createTab(url, active, store) {
-        return invoke('tabCreate', firefox ? {url, active, cookieStoreId:store} : {url, active});
+        const full = new URL(url);
+        full.searchParams.set('cpo-full-site','1');
+        return invoke('tabCreate', firefox ? {url:full.href, active, cookieStoreId:store} : {url:full.href, active});
     }
 
     const tabs = () => invoke('tabQuery', {});
@@ -76,13 +80,14 @@ const HOST: &str = r####"(() => {
     }
 
     async function refreshAccounts() {
-        const previous = account.value;
+        const previous = account.value || navigation.get('account');
         const [all, stored, containers] = await Promise.all([
             tabs(), invoke('localGet',[accountKey]),
             firefox ? invoke('containerQuery',{}).catch(()=>[]) : []
         ]);
         const names = new Map(containers.map(container => [container.cookieStoreId, container.name]));
         const stores = new Set([defaultStore,...names.keys()]);
+        if(firefox && /^firefox-container-\d+$/.test(navigation.get('account') || '')) stores.add(navigation.get('account'));
         const savedStores = stored?.[accountKey];
         if (Array.isArray(savedStores)) for (const store of savedStores) stores.add(store);
         for (const tab of all) {
@@ -98,9 +103,14 @@ const HOST: &str = r####"(() => {
         const store = account.value;
         const previous = conversation.value;
         const saved = await rowsFor(store);
+        const routed = requestedChat && store === (navigation.get('account') || defaultStore)
+            ? conversationUrl(requestedChat) : null;
+        if(routed && !saved.some(row=>row.url===routed.url))saved.unshift({url:routed.url,title:'Conversation from this link'});
+
         if (account.value !== store) return;
         conversation.replaceChildren(...saved.map(row => new Option(row.title, row.url)));
         if (saved.some(row => row.url === previous)) conversation.value = previous;
+        else if(routed)conversation.value=routed.url;
         await renderJobs();
     }
 

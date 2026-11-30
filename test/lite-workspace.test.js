@@ -32,12 +32,14 @@ test('Lite imports and queues only within the selected Firefox container', async
     const all = [{ ...tab, id: 1, cookieStoreId: accountA, title: 'First account' }, tab];
     const storage = {};
     const requests = [];
+    const opened = [];
     const invoke = async (method, ...args) => {
         switch (method) {
         case 'syncGet': return args[0];
         case 'localGet': return Object.fromEntries(args[0].map(key => [key, storage[key]]));
         case 'localSet': Object.assign(storage, args[0]); return undefined;
         case 'tabQuery': return all;
+        case 'tabCreate': opened.push(args[0]); return tab;
         case 'tabGet': return all.find(candidate => candidate.id === args[0]);
         case 'containerQuery': return [
             { cookieStoreId: accountA, name: 'First' },
@@ -62,7 +64,7 @@ test('Lite imports and queues only within the selected Firefox container', async
     globalThis.CpoBrowserApi = browserApi;
     try {
         vm.runInNewContext(fs.readFileSync(path.join(root, 'lite.js'), 'utf8'), {
-            document, URL, setTimeout, CpoQueueEngine:engine, CpoBrowserApi:browserApi,
+            document, URL, URLSearchParams, window:{location:{search:'?account=firefox-container-2&conversation=%2Fc%2Fshared-id'}}, setTimeout, CpoQueueEngine:engine, CpoBrowserApi:browserApi,
             Option: function Option(text, value) { this.text = text; this.value = value; },
             chrome: { runtime:{getManifest:()=>({manifest_version:2})}, storage:{onChanged:{addListener(){}}} }
         });
@@ -70,7 +72,11 @@ test('Lite imports and queues only within the selected Firefox container', async
         const el = document.getElementById;
         const account = el('account');
         assert.equal(account.children.find(option => option.value === accountB).text, 'Second');
-        account.value = accountB;
+        assert.equal(account.value, accountB);
+        assert.equal(el('conversation').value, url);
+        await el('home').onclick();
+        assert.equal(opened[0].cookieStoreId, accountB);
+        assert.equal(new URL(opened[0].url).searchParams.get('cpo-full-site'), '1');
         await el('refresh').onclick();
         assert.deepEqual(Array.from(storage['liteConversations:' + accountB], row => row.title), ['Second account','Older chat']);
         assert.equal(storage['liteConversations:' + accountA], undefined);
