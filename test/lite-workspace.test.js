@@ -67,18 +67,18 @@ test('Lite imports and queues only within the selected Firefox container', async
         }
     };
     // The generated host injects only the sidebar collector into an open tab.
+    let usagePayload = {
+        plan_type:'plus',
+        rate_limit:{
+            primary_window:{used_percent:40,reset_at:Math.floor(Date.now()/1000)+5*60*60,limit_window_seconds:5*60*60},
+            secondary_window:{used_percent:15,reset_at:Math.floor(Date.now()/1000)+6*24*60*60,limit_window_seconds:7*24*60*60}
+        }
+    };
     const browserApi = {
         invoke,
         inject: async ({target,func}) => {
             assert.equal(target.tabId, tab.id);
-            if (func?.name === 'readChatGPTUsageInPage') {
-                return [{ result: {
-                    ok:true,
-                    planType:'plus',
-                    primary:{usedPercent:40,resetAt:Date.now()+5*60*60*1000,windowSeconds:5*60*60},
-                    secondary:{usedPercent:15,resetAt:Date.now()+6*24*60*60*1000,windowSeconds:7*24*60*60}
-                }}];
-            }
+            if (func?.name === 'readChatGPTUsageInPage') return [{ result: await func() }];
             return [{ result:[{url:'https://chatgpt.com/c/older-chat',title:'Older chat'}] }];
         }
     };
@@ -88,6 +88,12 @@ test('Lite imports and queues only within the selected Firefox container', async
         vm.runInNewContext(fs.readFileSync(path.join(root, 'lite.js'), 'utf8'), {
             document, URL, URLSearchParams, window:{location:{search:'?account=firefox-container-2&conversation=%2Fc%2Fshared-id'}}, setTimeout, CpoQueueEngine:engine, CpoBrowserApi:browserApi,
             Option: function Option(text, value) { this.text = text; this.value = value; },
+            location: { origin:'https://chatgpt.com' },
+            fetch: async (url, options) => {
+                assert.equal(url, 'https://chatgpt.com/backend-api/wham/usage');
+                assert.equal(options.credentials, 'include');
+                return { ok:true, status:200, json:async () => usagePayload };
+            },
             setInterval: () => 1, clearInterval: () => {},
             chrome: { runtime:{getManifest:()=>({manifest_version:2})}, storage:{onChanged:{addListener(){}}} }
         });
@@ -102,6 +108,17 @@ test('Lite imports and queues only within the selected Firefox container', async
         assert.match(el('usage-windows').children[0].children[2].textContent, /40.0% used/);
         assert.equal(el('usage-windows').children[1].children[0].textContent, 'Weekly window');
         assert.match(el('usage-status').textContent, /Plan: plus/);
+        usagePayload = {
+            plan_type:'plus',
+            rate_limits:{
+                primary_window:{used_percent:12,reset_at:Math.floor(Date.now()/1000)+6*24*60*60,limit_window_seconds:7*24*60*60},
+                secondary_window:null
+            }
+        };
+        await el('usage-refresh').onclick();
+        assert.match(el('usage-windows').children[0].children[1].textContent, /not returned/);
+        assert.equal(el('usage-windows').children[1].children[0].textContent, 'Weekly window');
+        assert.match(el('usage-windows').children[1].children[2].textContent, /12.0% used/);
         await el('home').onclick();
         assert.equal(opened[0].cookieStoreId, accountB);
         assert.equal(new URL(opened[0].url).searchParams.get('cpo-full-site'), '1');

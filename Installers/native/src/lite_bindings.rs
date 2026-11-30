@@ -167,14 +167,18 @@ const HOST: &str = r####"(() => {
             });
             if (!response.ok) return { ok: false, status: response.status };
             const data = await response.json();
-            const rate = data?.rate_limit || data?.rateLimit || {};
+            const rateSource = data?.rate_limit ?? data?.rate_limits ?? data?.rateLimit ?? {};
+            const rate = Array.isArray(rateSource) ? (rateSource[0]?.rate_limit ?? rateSource[0] ?? {}) : rateSource;
             const project = window => {
                 if (!window || typeof window !== 'object') return null;
+                const used = window.used_percent ?? window.usedPercent ?? window.used_percentage ?? window.usage_percent ?? null;
+                const left = window.percent_left ?? null;
                 return {
-                    usedPercent: window.used_percent ?? window.usedPercent ?? window.used_percentage ?? null,
-                    resetAt: window.reset_at ?? window.resetAt ?? null,
+                    usedPercent: used ?? (left == null ? null : 100 - Number(left)),
+                    resetAt: window.reset_at ?? window.resetAt ?? window.reset_time_ms ?? window.resetsAt ?? null,
                     resetAfterSeconds: window.reset_after_seconds ?? window.resetAfterSeconds ?? null,
-                    windowSeconds: window.limit_window_seconds ?? window.window_seconds ?? window.duration_seconds ?? null,
+                    windowSeconds: window.limit_window_seconds ?? window.window_seconds ?? window.duration_seconds ??
+                        window.windowDurationSeconds ?? (window.window_duration_mins == null ? null : Number(window.window_duration_mins) * 60),
                     used: window.used ?? null,
                     limit: window.limit ?? null
                 };
@@ -183,8 +187,8 @@ const HOST: &str = r####"(() => {
                 ok: true,
                 planType: data?.plan_type ?? data?.plan?.type ?? null,
                 messageCap: rate.message_cap ?? data?.message_cap ?? null,
-                primary: project(rate.primary_window ?? rate.primaryWindow),
-                secondary: project(rate.secondary_window ?? rate.secondaryWindow)
+                primary: project(rate.five_hour ?? rate.primary_window ?? rate.primary),
+                secondary: project(rate.weekly ?? rate.secondary_window ?? rate.secondary)
             };
         } catch (error) {
             return { ok: false, error: String(error?.message || error) };
@@ -223,12 +227,12 @@ const HOST: &str = r####"(() => {
             usedPercent = null;
         }
         const duration = raw.windowSeconds == null ? null : Number(raw.windowSeconds);
-        const label = Number.isFinite(duration) && duration > 12 * 60 * 60
+        const label = Number.isFinite(duration) && duration >= 172800
             ? 'Weekly window'
             : Number.isFinite(duration) && duration > 0
-                ? '5-hour window'
+                ? Math.max(1, Math.round(duration / 3600)) + '-hour window'
                 : fallbackLabel;
-        return { label, usedPercent, resetAt: usageResetTimestamp(raw) };
+        return { label, usedPercent, resetAt: usageResetTimestamp(raw), windowSeconds: Number.isFinite(duration) ? duration : null };
     }
 
     function formatUsageDuration(milliseconds) {
@@ -327,14 +331,21 @@ const HOST: &str = r####"(() => {
                 return;
             }
             const current = await invoke('tabGet', tab.id);
+            if (account.value !== store) return;
             if (!current || current.incognito || storeOf(current) !== store || current.url !== tab.url) {
                 info.textContent = 'The ChatGPT tab changed while usage was loading. Refresh and try again.';
                 return;
             }
-            const primary = normalizeUsageWindow(result.primary, '5-hour window');
-            const secondary = normalizeUsageWindow(result.secondary, 'Weekly window');
-            host.appendChild(createUsageCard('5-hour window', primary));
-            host.appendChild(createUsageCard('Weekly window', secondary));
+            const candidates = [
+                normalizeUsageWindow(result.primary, '5-hour window'),
+                normalizeUsageWindow(result.secondary, 'Weekly window')
+            ].filter(Boolean);
+            const fiveHour = candidates.find(window => window.windowSeconds != null
+                ? window.windowSeconds < 172800 : window.label !== 'Weekly window') || null;
+            const weekly = candidates.find(window => window.windowSeconds != null
+                ? window.windowSeconds >= 172800 : window.label === 'Weekly window') || null;
+            host.appendChild(createUsageCard('5-hour window', fiveHour));
+            host.appendChild(createUsageCard('Weekly window', weekly));
             const details = [];
             if (result.planType) details.push('Plan: ' + result.planType);
             const cap = Number(result.messageCap);
