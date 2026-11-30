@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>ChatGPT Lite</title>
+    <style>
+        :root { color-scheme: light dark; font: 15px system-ui, sans-serif; }
+        main { max-width: 42rem; margin: 3rem auto; padding: 0 1rem; }
+        fieldset { border: 0; margin: 0; padding: 0; display: grid; gap: 1rem; }
+        label { display: grid; gap: .35rem; }
+        button, select, textarea { font: inherit; padding: .5rem; }
+        .actions { display: flex; flex-wrap: wrap; gap: .5rem; }
+        textarea { resize: vertical; }
+        p { line-height: 1.5; }
+    </style>
+</head>
+<body>
+<main>
+    <h1>ChatGPT Lite</h1>
+    <p id="status" role="status"></p>
+    <fieldset id="workspace" disabled>
+        <label>Account <select id="account"></select></label>
+        <div class="actions">
+            <button id="home">Open ChatGPT</button>
+            <button id="refresh">Refresh from open tabs</button>
+            <button id="unload">Unload idle account tabs</button>
+        </div>
+        <label>Saved conversations <select id="conversation" size="7"></select></label>
+        <div class="actions">
+            <button id="open">Open conversation</button>
+        </div>
+        <form id="queue">
+            <label>Prompts <textarea id="prompts" rows="5" required placeholder="Separate prompts with a line containing only ---"></textarea></label>
+            <p><button type="submit">Add to queue</button></p>
+        </form>
+        <section id="jobs" aria-label="Queue status"></section>
+    </fieldset>
+</main>
+<script src="utils.js"></script>
+<script src="rust-queue-bridge.js"></script>
+<script src="lite.js"></script>
+</body>
+</html>

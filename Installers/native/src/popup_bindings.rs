@@ -111,6 +111,14 @@ document.addEventListener('DOMContentLoaded', async function () {
             masterSwitch.disabled=false;
         }
     });
+    document.getElementById('open-lite').addEventListener('click', async()=>{
+        try {
+            await globalThis.CpoBrowserApi.invoke('tabCreate',{url:chrome.runtime.getURL('lite.html'),active:true});
+        } catch {
+            switchStatus.hidden=false;
+            switchStatus.textContent='Could not open ChatGPT Lite.';
+        }
+    });
     const facts=(...values)=>values.reduce((flags,value,index)=>flags|(Number(!!value)<<index),0);
     const epoch=channel=>requirePopupNative(ui.popupControl(0,channel));
     const current=(channel,token)=>ui.popupControl(1,channel,token)===1;

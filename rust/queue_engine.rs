@@ -1,6 +1,8 @@
 //! Queue execution decisions and streaming legacy-compatible UTF-16 fingerprints.
 
 mod browser_api;
+mod lite_workspace;
+pub use lite_workspace::{cpo_lite_limit,cpo_lite_target};
 
 // A missing or malformed preference uses the enabled-by-default policy.
 // While disabled, allow status and cancellation but reject new work.

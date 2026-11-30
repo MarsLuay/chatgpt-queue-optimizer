@@ -8,6 +8,7 @@ mod history_store_bindings;
 mod queue_bindings;
 mod content_bindings;
 mod popup_bindings;
+mod lite_bindings;
 mod browser_bridge_bindings;
 mod background_bindings;
 mod local_artifacts;
@@ -19,7 +20,7 @@ use std::{env, fs, io::{self, Write, BufRead, BufReader}, path::{Path, PathBuf},
 use zip::{ZipWriter, write::FileOptions};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const ID: &str = "chatgpt-queue-optimizer@marsluay.local";
-const FILES: &[&str] = &["manifest.json","background.js","rust-queue-bridge.js","content.js","rust-browser-bindings.js","rust-browser-bridge.js","utils.js","popup.html","popup.js","options.html","history-viewer.html","history-viewer.js","history-store.js","history-viewer.css","styles.css","icon_16.png","icon_48.png","icon_128.png","optimizer_core.wasm","optimizer_browser.wasm","optimizer_history.wasm","optimizer_queue.wasm"];
+const FILES: &[&str] = &["manifest.json","background.js","rust-queue-bridge.js","content.js","rust-browser-bindings.js","rust-browser-bridge.js","utils.js","popup.html","popup.js","lite.html","lite.js","options.html","history-viewer.html","history-viewer.js","history-store.js","history-viewer.css","styles.css","icon_16.png","icon_48.png","icon_128.png","optimizer_core.wasm","optimizer_browser.wasm","optimizer_history.wasm","optimizer_queue.wasm"];
 const MODULES: &[(&str,&str)] = &[("optimizer_core","optimizer_core.rs"),("optimizer_browser","browser_engine.rs"),("optimizer_history","history_engine.rs"),("optimizer_queue","queue_engine.rs")];
 fn err(message: impl Into<String>) -> Box<dyn std::error::Error> { io::Error::new(io::ErrorKind::Other,message.into()).into() }
 fn stamp()->u128 {SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis()}
@@ -59,6 +60,7 @@ fn build_wasm(repo:&Path, stage:&Path)->Result<()> {
     queue_bindings::generate(stage)?;
     content_bindings::generate(stage)?;
     popup_bindings::generate(stage)?;
+    lite_bindings::generate(stage)?;
     background_bindings::generate(stage)?;
     Ok(())
 }
@@ -68,6 +70,7 @@ fn firefox_manifest(base:&Value)->Result<Value>{
     for key in ["permissions","host_permissions"]{
         if let Some(items)=base[key].as_array(){for item in items{permissions.push(item.as_str().ok_or_else(||err("Invalid permission"))?.to_string());}}
     }
+    permissions.extend(["cookies".to_owned(), "contextualIdentities".to_owned()]);
     permissions.sort();permissions.dedup();
     Ok(json!({
         "manifest_version":2,"name":base["name"],"description":base["description"],"version":base["version"],
@@ -129,7 +132,7 @@ fn package(repo:&Path)->Result<String>{
     for name in ["chrome-src","firefox-src"]{
         let dest=stage.join(name);fs::create_dir(&dest)?;
         for asset in FILES{
-            let src=if asset.ends_with(".wasm")||*asset==wasm_bindings::OUTPUT||*asset==browser_api_bindings::OUTPUT||*asset==history_viewer_bindings::OUTPUT||*asset==history_store_bindings::OUTPUT||*asset==queue_bindings::OUTPUT||*asset==content_bindings::OUTPUT||*asset==popup_bindings::OUTPUT||*asset==browser_bridge_bindings::OUTPUT||*asset==background_bindings::OUTPUT{stage.join(asset)}else{repo.join(asset)};
+            let src=if asset.ends_with(".wasm")||*asset==wasm_bindings::OUTPUT||*asset==browser_api_bindings::OUTPUT||*asset==history_viewer_bindings::OUTPUT||*asset==history_store_bindings::OUTPUT||*asset==queue_bindings::OUTPUT||*asset==content_bindings::OUTPUT||*asset==lite_bindings::OUTPUT||*asset==popup_bindings::OUTPUT||*asset==browser_bridge_bindings::OUTPUT||*asset==background_bindings::OUTPUT{stage.join(asset)}else{repo.join(asset)};
             if !fs::symlink_metadata(&src)?.file_type().is_file(){return Err(err(format!("Not a regular file: {asset}")));}
             fs::copy(src,dest.join(asset))?;
         }
@@ -147,6 +150,7 @@ fn package(repo:&Path)->Result<String>{
     publish_path(&stage.join(history_store_bindings::OUTPUT),&repo.join(history_store_bindings::OUTPUT))?;
     publish_path(&stage.join(queue_bindings::OUTPUT),&repo.join(queue_bindings::OUTPUT))?;
     publish_path(&stage.join(content_bindings::OUTPUT),&repo.join(content_bindings::OUTPUT))?;
+    publish_path(&stage.join(lite_bindings::OUTPUT),&repo.join(lite_bindings::OUTPUT))?;
     publish_path(&stage.join(popup_bindings::OUTPUT),&repo.join(popup_bindings::OUTPUT))?;
     publish_path(&stage.join(browser_bridge_bindings::OUTPUT),&repo.join(browser_bridge_bindings::OUTPUT))?;
     publish_path(&stage.join(background_bindings::OUTPUT),&repo.join(background_bindings::OUTPUT))?;
@@ -357,6 +361,7 @@ fn build_only(repo:&Path)->Result<()>{
     publish_path(&stage.join(history_store_bindings::OUTPUT),&repo.join(history_store_bindings::OUTPUT))?;
     publish_path(&stage.join(queue_bindings::OUTPUT),&repo.join(queue_bindings::OUTPUT))?;
     publish_path(&stage.join(content_bindings::OUTPUT),&repo.join(content_bindings::OUTPUT))?;
+    publish_path(&stage.join(lite_bindings::OUTPUT),&repo.join(lite_bindings::OUTPUT))?;
     publish_path(&stage.join(popup_bindings::OUTPUT),&repo.join(popup_bindings::OUTPUT))?;
     publish_path(&stage.join(browser_bridge_bindings::OUTPUT),&repo.join(browser_bridge_bindings::OUTPUT))?;
     publish_path(&stage.join(background_bindings::OUTPUT),&repo.join(background_bindings::OUTPUT))?;
@@ -482,6 +487,6 @@ mod tests{
             "permissions":["storage","alarms"],"host_permissions":["storage"],"commands":{},"content_scripts":[],"icons":{}});
         let result=firefox_manifest(&base).unwrap();assert_eq!(result["manifest_version"],2);
         assert_eq!(result["browser_specific_settings"]["gecko"]["id"],ID);
-        assert_eq!(result["permissions"],json!(["alarms","storage"]));
+        assert_eq!(result["permissions"],json!(["alarms","contextualIdentities","cookies","storage"]));
     }
 }

@@ -1,0 +1,306 @@
+//! Generate the Lite workspace's browser and DOM effects.
+use super::Result;
+use std::{fs, path::Path};
+
+pub const OUTPUT: &str = "lite.js";
+
+pub fn generate(stage: &Path) -> Result<()> {
+    fs::write(stage.join(OUTPUT), HOST)?;
+    Ok(())
+}
+
+const HOST: &str = r####"(() => {
+    'use strict';
+    const engine = globalThis.CpoQueueEngine;
+    const invoke = (...args) => globalThis.CpoBrowserApi.invoke(...args);
+    const el = id => document.getElementById(id);
+    const workspace = el('workspace');
+    const account = el('account');
+    const conversation = el('conversation');
+    const firefox = chrome.runtime.getManifest().manifest_version === 2;
+    const defaultStore = firefox ? 'firefox-default' : 'profile';
+    const storeOf = tab => firefox ? tab?.cookieStoreId : defaultStore;
+    const namespace = 'liteConversations:';
+    const accountKey = 'liteAccounts';
+    const markerKey = tabId => 'liteManagedTab:' + tabId;
+    let enabled = false;
+    let busy = false;
+
+    function status(message) {
+        el('status').textContent = message;
+    }
+
+    function conversationUrl(value) {
+        try {
+            const url = new URL(value, 'https://chatgpt.com');
+            if (url.protocol !== 'https:' || url.username || url.password ||
+                engine.providerHost(url.hostname) !== 1 || url.port) return null;
+            const route = engine.providerRoute(1, url.pathname);
+            if (route?.type !== 'existing') return null;
+            const id = route.conversationId;
+            const path = url.pathname.replace(/\/$/, '');
+            if (!path.endsWith('/c/' + id)) return null;
+            return { url: 'https://chatgpt.com' + path, id, key: 'chatgpt:c:' + id };
+        } catch { return null; }
+    }
+
+    function target(tab, store, chat, liveIdentity = null) {
+        const facts = Number(conversationUrl(tab?.url || tab?.pendingUrl || '')?.id === chat.id) |
+            (Number(storeOf(tab) === store) << 1) | (Number(!!tab?.id && !tab.incognito) << 2) |
+            (Number(tab?.status === 'complete' && !tab.discarded) << 3) |
+            (Number(liveIdentity?.key === chat.key) << 4);
+        return engine.call('cpo_lite_target', [Number(liveIdentity !== null), facts]) === 1;
+    }
+
+    function accountLabel(store) {
+        if (store === defaultStore) return firefox ? 'Default Firefox account' : 'This browser profile';
+        return 'Firefox container ' + store.replace(/^firefox-container-/, '');
+    }
+
+    function createTab(url, active, store) {
+        return invoke('tabCreate', firefox ? {url, active, cookieStoreId:store} : {url, active});
+    }
+
+    const tabs = () => invoke('tabQuery', {});
+    const send = request => invoke('runtimeSend', request);
+    const rowsFor = async store => {
+        const key = namespace + store;
+        const saved = (await invoke('localGet', [key]))?.[key];
+        return Array.isArray(saved) ? saved : [];
+    };
+
+    function selectedChat() {
+        const chat = conversationUrl(conversation.value);
+        if (!chat) throw new Error('Select a saved conversation first.');
+        return chat;
+    }
+
+    async function refreshAccounts() {
+        const previous = account.value;
+        const [all, stored, containers] = await Promise.all([
+            tabs(), invoke('localGet',[accountKey]),
+            firefox ? invoke('containerQuery',{}).catch(()=>[]) : []
+        ]);
+        const names = new Map(containers.map(container => [container.cookieStoreId, container.name]));
+        const stores = new Set([defaultStore,...names.keys()]);
+        const savedStores = stored?.[accountKey];
+        if (Array.isArray(savedStores)) for (const store of savedStores) stores.add(store);
+        for (const tab of all) {
+            try {
+                if (!tab.incognito && storeOf(tab) && engine.providerHost(new URL(tab.url).hostname) === 1) stores.add(storeOf(tab));
+            } catch {}
+        }
+        account.replaceChildren(...Array.from(stores, store => new Option(names.get(store) || accountLabel(store), store)));
+        account.value = stores.has(previous) ? previous : defaultStore;
+    }
+
+    async function render() {
+        const store = account.value;
+        const previous = conversation.value;
+        const saved = await rowsFor(store);
+        if (account.value !== store) return;
+        conversation.replaceChildren(...saved.map(row => new Option(row.title, row.url)));
+        if (saved.some(row => row.url === previous)) conversation.value = previous;
+        await renderJobs();
+    }
+
+    async function renderJobs() {
+        const store = account.value;
+        const [all, result] = await Promise.all([tabs(), send({action:'getRunningJobs'})]);
+        if (account.value !== store) return;
+        const byId = new Map(all.filter(tab => !tab.incognito && storeOf(tab) === store).map(tab => [String(tab.id), tab]));
+        const jobs = el('jobs');
+        jobs.replaceChildren();
+        for (const [id, job] of Object.entries(result?.jobs || {})) {
+            const tab = byId.get(id);
+            if (!conversationUrl(tab?.url)) continue;
+            const row = document.createElement('p');
+            const label = engine.popupStatus(job) || job.status || 'Queued';
+            row.append(document.createTextNode((tab.title || 'ChatGPT') + ' · ' + label + ' '));
+            for (const [name, action] of [['Retry','retryPausedJob'],['Stop','stopSequence']]) {
+                if (name === 'Retry' && !job.isPaused && job.status !== 'paused') continue;
+                const button = document.createElement('button');
+                button.type = 'button';
+                button.textContent = name;
+                button.onclick = () => run(async () => {
+                    const liveTab = await invoke('tabGet', Number(id));
+                    if (!liveTab || liveTab.incognito || storeOf(liveTab) !== account.value) {
+                        throw new Error('The queue tab changed accounts.');
+                    }
+                    const reply = await send({action,tabId:Number(id)});
+                    if (!reply?.ok) throw new Error(reply?.error || 'Could not update queue.');
+                    await render();
+                });
+                row.append(button);
+            }
+            jobs.append(row);
+        }
+    }
+
+    // Run only on an explicitly selected ChatGPT tab. Read navigation links
+    // and their labels without collecting message bodies or session cookies.
+    function readSidebar(maximum, titleLimit) {
+        const rows = [];
+        for (const link of document.querySelectorAll('nav a[href], aside a[href]')) {
+            if (!link.pathname.includes('/c/')) continue;
+            const title = (link.textContent || '').trim().slice(0, titleLimit);
+            if (title) rows.push({url:link.href,title});
+            if (rows.length >= maximum) break;
+        }
+        return rows;
+    }
+
+    async function importHistory() {
+        await refreshAccounts();
+        const store = account.value;
+        const max = engine.call('cpo_lite_limit',[0]);
+        const titleLimit = engine.call('cpo_lite_limit',[2]);
+        const found = new Map();
+        function add(row) {
+            const chat = conversationUrl(row.url);
+            if (chat && !found.has(chat.id) && found.size < max) {
+                found.set(chat.id, {url:chat.url,title:String(row.title || chat.id).slice(0,titleLimit)});
+            }
+        }
+        let inspected = false;
+        for (const tab of await tabs()) {
+            if (tab.incognito || storeOf(tab) !== store) continue;
+            add(tab);
+            if (inspected || tab.discarded || tab.status !== 'complete') continue;
+            let url;
+            try { url = new URL(tab.url); } catch { continue; }
+            if (url.origin !== 'https://chatgpt.com') continue;
+            try {
+                const result = await globalThis.CpoBrowserApi.inject({target:{tabId:tab.id},func:readSidebar,args:[max,titleLimit]});
+                const current = await invoke('tabGet', tab.id);
+                if (current?.url !== tab.url || storeOf(current) !== store || current.incognito) continue;
+                for (const row of result?.[0]?.result || result?.[0] || []) add(row);
+                inspected = true;
+            } catch {}
+        }
+        const imported = found.size;
+        for (const row of await rowsFor(store)) add(row);
+        const keys = (await invoke('localGet', [accountKey]))?.[accountKey] || [];
+        await invoke('localSet', {
+            [accountKey]:Array.from(new Set([...keys,store])),
+            [namespace + store]:Array.from(found.values())
+        });
+        await render();
+        status(imported ? 'Saved ' + found.size + ' conversation links.' : 'Open ChatGPT in this account, then refresh to import its visible history.');
+    }
+
+    async function openConversation(active) {
+        const chat = selectedChat();
+        const store = account.value;
+        const all = await tabs();
+        const candidates = all.filter(tab => target(tab,store,chat));
+        const running = !active && candidates.length ? (await send({action:'getRunningJobs'}))?.jobs : null;
+        const existingQueue = candidates.find(tab => running?.[tab.id]);
+        const matching = existingQueue || candidates.find(tab => !tab.discarded) || candidates[0];
+        if (matching) {
+            if (active) await invoke('tabUpdate', matching.id, {active:true});
+            else if (matching.discarded) {
+                try {
+                    await invoke('tabReload', matching.id);
+                    const reloaded = await invoke('tabGet', matching.id);
+                    if (!reloaded.discarded || existingQueue) return reloaded;
+                } catch (error) {
+                    if (existingQueue) throw error;
+                }
+                return createTab(chat.url,false,store);
+            }
+            return matching;
+        }
+        return createTab(chat.url,active,store);
+    }
+
+    async function enqueue() {
+        const store = account.value;
+        const chat = selectedChat();
+        const input = el('prompts');
+        const messages = input.value.split(/^---[ \t]*$/m).map(text => text.trim()).filter(Boolean);
+        const limit = engine.call('cpo_lite_limit',[1]);
+        if (!messages.length || messages.length > limit) throw new Error('Enter between 1 and ' + limit + ' prompts.');
+        const tab = await openConversation(false);
+        const id = tab?.id;
+        if (!id || tab.incognito || storeOf(tab) !== store) throw new Error('Could not open the selected account safely.');
+        let identity = null;
+        for (let attempt = 0; attempt < 40; attempt++) {
+            const current = await invoke('tabGet', id);
+            if (storeOf(current) !== store || current.incognito) break;
+            if (target(current,store,chat) && current.status === 'complete') {
+                const reply = await invoke('tabSend',id,{type:'GET_CONVERSATION_IDENTITY'}).catch(()=>null);
+                if (target(current,store,chat,reply?.identity || {})) {
+                    identity = reply.identity;
+                    break;
+                }
+            }
+            await new Promise(resolve => setTimeout(resolve,250));
+        }
+        if (!identity) throw new Error('Could not verify the conversation in this account. Open it and check that you are signed in.');
+        const current = await invoke('tabGet', id);
+        if (!target(current,store,chat,identity)) throw new Error('The queue target changed.');
+        await invoke('localSet',{[markerKey(id)]:{store, url:current.url, key:chat.key}});
+        const request = {tabId:id,conversationIdentity:identity,waitForIdleBeforeStart:true};
+        const result = await send(messages.length === 1
+            ? {...request, action:'enqueueMessage', message:messages[0], position:'end'}
+            : {...request, action:'startSequence', messages});
+        if (!result?.ok) throw new Error(result?.error || 'Could not queue the prompts.');
+        input.value = '';
+        status('Queued ' + messages.length + (messages.length === 1 ? ' prompt.' : ' prompts.'));
+        await render();
+    }
+
+    async function unload() {
+        const store = account.value;
+        let count = 0;
+        for (const tab of await tabs()) {
+            const chat = conversationUrl(tab.url);
+            if (!chat || !target(tab,store,chat) || tab.active || tab.discarded) continue;
+            const result = await send({action:'discardHistorySource',tabId:tab.id,expectedUrl:tab.url,expectedIdentity:chat.key});
+            if (result?.ok) count++;
+        }
+        status(count ? 'Unloaded ' + count + ' idle conversation tab(s).' : 'No idle conversation tabs were eligible to unload.');
+    }
+
+    function applyPreference(value) {
+        enabled = engine.extensionAllowed(value);
+        workspace.disabled = !enabled || busy;
+        if (!enabled) status('Extension off. Turn it on from the extension popup.');
+    }
+
+    async function run(effect) {
+        if (busy || !enabled) return;
+        busy = true;
+        workspace.disabled = true;
+        status('');
+        try { await effect(); }
+        catch (error) { status(error?.message || 'Could not complete the action.'); }
+        finally {
+            busy = false;
+            workspace.disabled = !enabled;
+        }
+    }
+
+    async function initialize() {
+        if (!await engine.load()) throw new Error('Required Rust queue engine unavailable.');
+        applyPreference(await engine.readExtensionPreference());
+        await refreshAccounts();
+        await render();
+        el('home').onclick = () => run(() => createTab('https://chatgpt.com/',true,account.value));
+        el('refresh').onclick = () => run(importHistory);
+        el('open').onclick = () => run(() => openConversation(true));
+        el('unload').onclick = () => run(unload);
+        account.onchange = () => run(render);
+        el('queue').onsubmit = event => { event.preventDefault(); run(enqueue); };
+        chrome.storage.onChanged.addListener((changes, area) => {
+            if (area === 'sync' && changes[engine.extensionKey]) {
+                applyPreference(changes[engine.extensionKey].newValue);
+                if (enabled) status('');
+            }
+            if (area === 'local' && changes.runningJobs && !busy && enabled) renderJobs().catch(()=>{});
+        });
+    }
+    initialize().catch(error => status(error?.message || 'Could not open ChatGPT Lite.'));
+})();
+"####;

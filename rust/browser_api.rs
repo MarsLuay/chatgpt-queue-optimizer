@@ -1,12 +1,12 @@
 //! Shared browser transport policy and build-time binding descriptors.
 //! Operation IDs are stable and one-based. Only the first six support
 //! emergency bootstrap when the queue WASM is unavailable.
-pub const API_EVENTS: &[&[u8]] = &[b"localGet",b"localSet",b"syncGet",b"syncSet",b"tabGet",b"tabQuery",b"tabUpdate",b"tabCreate",b"tabSend",b"runtimeSend",b"tabDiscard",b"tabReload",b"scriptExecute",b"cssInsert",b"legacyScriptExecute",b"legacyCssInsert"];
+pub const API_EVENTS: &[&[u8]] = &[b"localGet",b"localSet",b"syncGet",b"syncSet",b"tabGet",b"tabQuery",b"tabUpdate",b"tabCreate",b"tabSend",b"runtimeSend",b"tabDiscard",b"tabReload",b"scriptExecute",b"cssInsert",b"legacyScriptExecute",b"legacyCssInsert",b"localRemove",b"containerQuery"];
 pub const API_PATHS: &[&[u8]] = &[
     b"storage.local.get",b"storage.local.set",b"storage.sync.get",b"storage.sync.set",
     b"tabs.get",b"tabs.query",b"tabs.update",b"tabs.create",b"tabs.sendMessage",
     b"runtime.sendMessage",b"tabs.discard",b"tabs.reload",b"scripting.executeScript",
-    b"scripting.insertCSS",b"tabs.executeScript",b"tabs.insertCSS",
+    b"scripting.insertCSS",b"tabs.executeScript",b"tabs.insertCSS",b"storage.local.remove",b"contextualIdentities.query",
 ];
 #[allow(dead_code)]
 pub const EMERGENCY_COUNT: usize = 6;
@@ -14,7 +14,7 @@ pub const EMERGENCY_COUNT: usize = 6;
 // Promise API first; callback API second. Unknown operations fail closed.
 #[no_mangle]
 pub extern "C" fn cpo_api_mode(code:u32,argc:u32,flags:u32)->u32 {
-    let expected=match code{1..=6|8|10..=14=>1,7|9|15|16=>2,_=>return 0};
+    let expected=match code{1..=6|8|10..=14|17|18=>1,7|9|15|16=>2,_=>return 0};
     if argc!=expected{return 0;}
     if flags&1!=0{1}else if flags&2!=0{2}else{0}
 }

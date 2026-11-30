@@ -82,10 +82,17 @@ function isIdleDiscardCandidate(tab, minutes, now = Date.now()) {
 
 // Explicit user request from the extension's local reader, not from a web page.
 async function discardHistorySource(request, sender) {
-    if(!await globalThis.CpoQueueEngine?.load())return {ok:false,error:'Native tab safety engine unavailable.'};
-    if (typeof chrome.tabs.discard !== 'function' ||
-        typeof sender?.url !== 'string' || sender.url.split('?')[0] !== chrome.runtime.getURL('history-viewer.html')) {
+    const page=sender?.url?.split('?')[0];
+    if (page !== chrome.runtime.getURL('history-viewer.html') &&
+        page !== chrome.runtime.getURL('lite.html')) {
         return { ok: false, error: 'Tab unloading is unavailable from this context.' };
+    }
+    return discardIdleConversation(request);
+}
+
+async function discardIdleConversation(request, expectedStore=null) {
+    if(!await extensionAllowed() || typeof chrome.tabs.discard !== 'function') {
+        return {ok:false,error:'Tab unloading is unavailable.'};
     }
     const tabId = Number(request.tabId);
     const expectedUrl = request.expectedUrl;
@@ -96,6 +103,7 @@ async function discardHistorySource(request, sender) {
         return { ok: false, error: 'Invalid source conversation.' };
     }
     const safeTab = tab => !!tab && tab.id === tabId && tab.url === expectedUrl &&
+        (expectedStore === null || (tab.cookieStoreId || 'profile') === expectedStore) &&
         (globalThis.CpoQueueEngine?.tabDiscard(tab,0,1,0,Date.now(),'chatgpt') ?? 0) === 1 &&
         tab.active === false && tab.highlighted !== true && tab.discarded !== true &&
         tab.pinned !== true && tab.audible !== true && tab.incognito !== true &&
@@ -127,6 +135,18 @@ async function discardHistorySource(request, sender) {
     } catch {
         return { ok: false, error: 'Unable to verify or discard the source tab.' };
     }
+}
+
+async function unloadCompletedLiteTab(tabId, targetKey) {
+    const key='liteManagedTab:' + tabId;
+    const marker=(await readLocalStorage([key]))?.[key];
+    if (!marker) return;
+    if (marker.key === targetKey) {
+        await discardIdleConversation({
+            tabId, expectedUrl:marker.url, expectedIdentity:targetKey
+        },marker.store);
+    }
+    await globalThis.CpoBrowserApi.invoke('localRemove',key);
 }
 
 function configureIdleDiscardAlarm(minutes) {
@@ -744,6 +764,7 @@ chrome.runtime.onInstalled.addListener(() => {
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
+    globalThis.CpoBrowserApi.invoke('localRemove','liteManagedTab:' + tabId).catch(()=>{});
     revokeClickGrant(tabId);
     if(!jobs.canPersist()){
         if(jobs.has(tabId))emergencyStopQueues(tabId);
@@ -1492,9 +1513,13 @@ async function processQueue(tabId) {
                     logQueueEvent(tabId,'success','Queue completed.',{
                         completedCount:job.completedCount||0,totalMessages:getTotalMessages(job)
                     });
-                    jobs.delete(tabId);
-                    updateRunningJobsStorage({force:true});
-                    recordCompletedRun(tabId);
+                    {
+                        const targetKey=job.targetKey;
+                        jobs.delete(tabId);
+                        await updateRunningJobsStorage({force:true});
+                        recordCompletedRun(tabId);
+                        await unloadCompletedLiteTab(tabId,targetKey).catch(()=>{});
+                    }
                     return;
                 default:throw new Error('Invalid native queue effect or continuation.');
             }

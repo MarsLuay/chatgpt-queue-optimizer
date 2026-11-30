@@ -1,0 +1,87 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const engine = require('../rust-queue-bridge.js');
+
+test('Lite imports and queues only within the selected Firefox container', async () => {
+    const root = path.join(__dirname, '..');
+    const { instance } = await WebAssembly.instantiate(fs.readFileSync(path.join(root, 'optimizer_queue.wasm')));
+    engine.install(instance.exports);
+    const elements = new Map();
+    const node = () => ({
+        value: '', textContent: '', disabled: false, children: [],
+        replaceChildren(...children) { this.children = children; this.value = children[0]?.value || ''; },
+        append(...children) { this.children.push(...children); }
+    });
+    const document = {
+        getElementById(id) {
+            if (!elements.has(id)) elements.set(id, node());
+            return elements.get(id);
+        },
+        createElement: node,
+        createTextNode: text => text
+    };
+    const accountA = 'firefox-container-1';
+    const accountB = 'firefox-container-2';
+    const url = 'https://chatgpt.com/c/shared-id';
+    const tab = {
+        id: 2, title: 'Second account', url, cookieStoreId: accountB, status: 'complete'
+    };
+    const all = [{ ...tab, id: 1, cookieStoreId: accountA, title: 'First account' }, tab];
+    const storage = {};
+    const requests = [];
+    const invoke = async (method, ...args) => {
+        switch (method) {
+        case 'syncGet': return args[0];
+        case 'localGet': return Object.fromEntries(args[0].map(key => [key, storage[key]]));
+        case 'localSet': Object.assign(storage, args[0]); return undefined;
+        case 'tabQuery': return all;
+        case 'tabGet': return all.find(candidate => candidate.id === args[0]);
+        case 'containerQuery': return [
+            { cookieStoreId: accountA, name: 'First' },
+            { cookieStoreId: accountB, name: 'Second' }
+        ];
+        case 'tabSend': return { identity: { provider:'chatgpt', type:'existing', conversationId:'shared-id', key:'chatgpt:c:shared-id' } };
+        case 'runtimeSend':
+            requests.push(args[0]);
+            return { ok:true, jobs:{} };
+        default: throw new Error('Unexpected browser operation ' + method);
+        }
+    };
+    // The generated host injects only the sidebar collector into an open tab.
+    const browserApi = {
+        invoke,
+        inject: async ({target}) => {
+            assert.equal(target.tabId, tab.id);
+            return [{ result:[{url:'https://chatgpt.com/c/older-chat',title:'Older chat'}] }];
+        }
+    };
+    const oldApi = globalThis.CpoBrowserApi;
+    globalThis.CpoBrowserApi = browserApi;
+    try {
+        vm.runInNewContext(fs.readFileSync(path.join(root, 'lite.js'), 'utf8'), {
+            document, URL, setTimeout, CpoQueueEngine:engine, CpoBrowserApi:browserApi,
+            Option: function Option(text, value) { this.text = text; this.value = value; },
+            chrome: { runtime:{getManifest:()=>({manifest_version:2})}, storage:{onChanged:{addListener(){}}} }
+        });
+        await new Promise(setImmediate);
+        const el = document.getElementById;
+        const account = el('account');
+        assert.equal(account.children.find(option => option.value === accountB).text, 'Second');
+        account.value = accountB;
+        await el('refresh').onclick();
+        assert.deepEqual(Array.from(storage['liteConversations:' + accountB], row => row.title), ['Second account','Older chat']);
+        assert.equal(storage['liteConversations:' + accountA], undefined);
+        el('prompts').value = 'First prompt\n---\nSecond prompt';
+        el('queue').onsubmit({preventDefault(){}});
+        await new Promise(setImmediate);
+        const queued = requests.find(request => request.action === 'startSequence');
+        assert.equal(queued.tabId, tab.id);
+        assert.deepEqual(Array.from(queued.messages), ['First prompt','Second prompt']);
+        assert.equal(storage['liteManagedTab:2'].store, accountB);
+    } finally {
+        globalThis.CpoBrowserApi = oldApi;
+    }
+});
