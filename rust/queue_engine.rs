@@ -768,7 +768,7 @@ mod tests {
     }
     #[test]
     fn durable_schema_and_defaults() {
-        assert_eq!(cpo_durable_field_count(),51);
+        assert_eq!(cpo_durable_field_count(),52);
         assert_eq!(cpo_durable_field_name(0,0),u32::from_le_bytes(*b"tabI"));
         assert_eq!(cpo_durable_field_rule(8,0),4);
         assert_eq!(cpo_durable_field_rule(8,1),3);
