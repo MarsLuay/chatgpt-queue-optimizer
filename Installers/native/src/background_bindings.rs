@@ -2433,10 +2433,7 @@ async function sendPromptToSpecificTab(tabId, text, expectedJob = jobs.get(tabId
 
 async function waitForTabResponse(tabId, context = {}) {
     if(!await globalThis.CpoQueueEngine?.load())return {ok:false,error:'Required Rust queue engine unavailable.',details:{failureClass:'non-retryable'}};
-    const queueSettings = {
-        ...QUEUE_SETTINGS_DEFAULTS,
-        ...context.queueSettings
-    };
+    const queueSettings = {...QUEUE_SETTINGS_DEFAULTS,...context.queueSettings};
     const liveJob = jobs.get(tabId);
     const now = Date.now();
     if (liveJob && !Number(liveJob.waitStartedAt || 0)) {
@@ -2444,42 +2441,29 @@ async function waitForTabResponse(tabId, context = {}) {
         liveJob.updatedAt = now;
         updateRunningJobsStorage();
     }
-
     const startedAt = Number(liveJob?.waitStartedAt) || now;
     const unlimited = queueSettings.queueUnlimitedRetryWait === true;
-    const ordinaryMaxWaitMs = Number(context.maxWaitMs) > 0
-        ? Number(context.maxWaitMs)
-        : QUEUE_WAIT_POLICY.responseMaxWaitMs;
-    const deepResearchMaxWaitMs = Number(context.deepResearchMaxWaitMs) > 0
-        ? Number(context.deepResearchMaxWaitMs)
-        : QUEUE_WAIT_POLICY.deepResearchMaxWaitMs;
-    const deepResearchStaleMs = Number(context.deepResearchStaleMs) > 0
-        ? Number(context.deepResearchStaleMs)
-        : QUEUE_WAIT_POLICY.deepResearchStaleMs;
-    const checkIntervalMs = Number(context.checkIntervalMs) > 0
-        ? Number(context.checkIntervalMs)
-        : QUEUE_WAIT_POLICY.checkIntervalMs;
+    const ordinaryMaxWaitMs = Number(context.maxWaitMs) > 0 ? Number(context.maxWaitMs) : QUEUE_WAIT_POLICY.responseMaxWaitMs;
+    const deepResearchMaxWaitMs = Number(context.deepResearchMaxWaitMs) > 0 ? Number(context.deepResearchMaxWaitMs) : QUEUE_WAIT_POLICY.deepResearchMaxWaitMs;
+    const deepResearchStaleMs = Number(context.deepResearchStaleMs) > 0 ? Number(context.deepResearchStaleMs) : QUEUE_WAIT_POLICY.deepResearchStaleMs;
+    const checkIntervalMs = Number(context.checkIntervalMs) > 0 ? Number(context.checkIntervalMs) : QUEUE_WAIT_POLICY.checkIntervalMs;
     let sawGenerating = liveJob?.sawGenerating === true;
     let sawDeepResearch = liveJob?.sawDeepResearch === true;
     let lease;
     try{lease=jobs.waitControl(liveJob,0,0,0,0,startedAt);}catch{}
     if(!lease)return {ok:false,error:'Queue stopped or a native response wait is already active.',details:{failureClass:'user-stop'}};
-    const waitNative=(op,a=0,b=0,now=Date.now())=>{
-        try{return jobs.waitControl(liveJob,lease,op,a,b,now);}catch{return null;}
+    const waitNative=(op,a=0,b=0,time=Date.now())=>{
+        try{return jobs.waitControl(liveJob,lease,op,a,b,time);}catch{return null;}
     };
     const waitLabel = getWaitContextLabel(context);
     const commandBinding = getCommandBinding(liveJob, context);
     const hasCommandBinding = !context.waitForExistingGeneration && !!(commandBinding.userTurnId || commandBinding.commandFingerprint);
-    const requiredConfirmSamples = Math.max(1, Number(context.terminalConfirmSamples || QUEUE_WAIT_POLICY.terminalConfirmSamples) || 2);
-
-    // Save delivery-state transitions promptly, but coalesce unchanged
-    // heartbeat writes to avoid serializing large queued commands every poll.
+    const requiredConfirmSamples = Math.min(32767,Math.max(1,Math.ceil(Number(context.terminalConfirmSamples || QUEUE_WAIT_POLICY.terminalConfirmSamples) || 2)));
     const persistWaitSignals=(force=false)=>{
         if(jobs.get(tabId)!==liveJob)return;
         const flags=Number(force)|(Number(sawGenerating)<<1)|(Number(sawDeepResearch)<<2);
         if(waitNative(4,flags)===1)updateRunningJobsStorage();
     };
-
     const buildWaitDetails = (extra = {}) => {
         const current = jobs.get(tabId);
         return {
@@ -2492,326 +2476,169 @@ async function waitForTabResponse(tabId, context = {}) {
             ...extra
         };
     };
-
     return new Promise((resolveRaw) => {
         let settled = false;
         let checkInterval = null;
         const resolve = (value) => {
-            if (settled) {
-                return;
-            }
+            if (settled)return;
             settled = true;
-            if (checkInterval) {
-                clearInterval(checkInterval);
-            }
+            if (checkInterval)clearInterval(checkInterval);
             try{persistWaitSignals(true);}
             catch(error){console.warn('Native wait checkpoint could not be saved:',error);}
             finally{waitNative(6);resolveRaw(value);}
         };
-        const pollGeneration = () => {
-            if (settled) {
-                clearInterval(checkInterval);
-                return;
+        const finishObservationFailure=(action,state,responseState)=>{
+            const failure=action-16;
+            if(failure===1){
+                resolve({ok:false,isDeliveryTimeout:true,error:state.matchedError||'Message delivery timed out. Please try again.',
+                    details:buildWaitDetails({failureClass:'timeout',state,responseState})});
+            }else if(failure===2){
+                resolve({ok:false,isDeliveryTimeout:false,error:'ChatGPT conversation reached maximum length.',
+                    details:buildWaitDetails({failureClass:'conversation-max-length',conversationCapacityReached:true,
+                        requiresNewConversation:true,state,responseState})});
+            }else if(failure===3){
+                resolve({ok:false,isDeliveryTimeout:false,error:'ChatGPT showed an error or retry state.',
+                    details:buildWaitDetails({failureClass:state.hasTryAgainButton||responseState?.source==='retry-visible'?'retry-visible':'generation-error',
+                        providerState:summarizeProviderState(state,responseState),state,responseState})});
+            }else if(failure===4){
+                resolve({ok:false,error:'ChatGPT is waiting for the user.',
+                    details:buildWaitDetails({failureClass:'waiting-for-user',state,responseState})});
+            }else if(failure===5){
+                resolve({ok:false,error:'The ChatGPT response was interrupted.',
+                    details:buildWaitDetails({failureClass:'interrupted',state,responseState})});
+            }else{
+                resolve({ok:false,error:'Native response failure classification unavailable.',details:{failureClass:'non-retryable'}});
             }
+        };
+        const pollGeneration = () => {
+            if(settled){clearInterval(checkInterval);return;}
             const job=jobs.get(tabId);
             if(job!==liveJob){resolve({ok:false,error:'Queue ownership changed or native wait unavailable.',details:{failureClass:'user-stop'}});return;}
-            const flags=(Number(unlimited)<<2)|(Number(queueSettings.queueDeepResearchAware)<<3);
-            const gate=jobs.pollAdmit(liveJob,lease,flags,Date.now(),startedAt,ordinaryMaxWaitMs,deepResearchMaxWaitMs,deepResearchStaleMs);
+            const pollFlags=(Number(unlimited)<<2)|(Number(queueSettings.queueDeepResearchAware)<<3);
+            const gate=jobs.pollAdmit(liveJob,lease,pollFlags,Date.now(),startedAt,ordinaryMaxWaitMs,deepResearchMaxWaitMs,deepResearchStaleMs);
             if(gate===5)return;
             if(gate==null){resolve({ok:false,error:'Native response poll admission unavailable.',details:{failureClass:'non-retryable'}});return;}
             if(gate===1||gate===2){
                 resolve({ok:false,error:gate===1?'Queue was stopped.':'Queue was paused.',
-                    details:buildWaitDetails({failureClass:gate===1?'user-stop':'non-retryable'})});
-                return;
+                    details:buildWaitDetails({failureClass:gate===1?'user-stop':'non-retryable'})});return;
             }
             if(gate===3){
                 const researchTimeout=queueSettings.queueDeepResearchAware&&sawDeepResearch;
                 resolve({ok:false,error:researchTimeout?'Timed out waiting for Deep Research to finish.':
                     hasCommandBinding?'No terminal response was confirmed for this command.':'Timed out waiting for ChatGPT response.',
-                    details:buildWaitDetails({failureClass:'timeout',timedOut:true,pendingWithoutTerminal:true})});
-                return;
+                    details:buildWaitDetails({failureClass:'timeout',timedOut:true,pendingWithoutTerminal:true})});return;
             }
             if(gate===4){
                 resolve({ok:false,error:'Deep Research stalled without progress.',
-                    details:buildWaitDetails({failureClass:'stalled-research',stalledResearch:true})});
-                return;
+                    details:buildWaitDetails({failureClass:'stalled-research',stalledResearch:true})});return;
             }
-
-            try {
-                sendTabMessage(tabId, { type: 'CHECK_GENERATION_STATE', commandBinding }).then((response) => {
-                    if (settled) {
-                        return;
+            try{
+                sendTabMessage(tabId,{type:'CHECK_GENERATION_STATE',commandBinding}).then(response=>{
+                    if(settled)return;
+                    if(jobs.get(tabId)!==liveJob||jobs.processing(job,2)!==1){
+                        resolve({ok:false,error:'Queue ownership or activity changed during response polling.',details:{failureClass:'user-stop'}});return;
                     }
-
-                    if(jobs.get(tabId)!==liveJob||jobs.processing(job,2)!==1){resolve({ok:false,error:'Queue ownership or activity changed during response polling.',details:{failureClass:'user-stop'}});return;}
-                    const state = response?.state || {};
-                    const responseState = response?.responseState || null;
-                    const phase = String(responseState?.phase || '');
-
-                    jobs.transaction(job,15,0,{submittedUserTurnId:responseState?.userTurnId||null,
-                        assistantTurnId:responseState?.assistantTurnId||null,lastResponsePhase:phase});
+                    const state=response?.state||{};
+                    const responseState=response?.responseState||null;
+                    const phase=String(responseState?.phase||'');
                     const observation=globalThis.CpoQueueEngine?.waitObservation(state,responseState,queueSettings.queueDeepResearchAware);
                     if(!observation){resolve({ok:false,error:'Native response classifier unavailable.',details:{failureClass:'non-retryable'}});return;}
-                    const failure=observation.failure;
-                    if (failure === 1) {
-                        clearInterval(checkInterval);
-                        resolve({
-                            ok: false,
-                            isDeliveryTimeout: true,
-                            error: state.matchedError || 'Message delivery timed out. Please try again.',
-                            details: buildWaitDetails({
-                                failureClass: 'timeout',
-                                state,
-                                responseState
-                            })
-                        });
+                    const pageActive=!!state.generating||observation.deep||phase==='active'||observation.incomplete;
+                    const bindingMatches=!commandBinding.userTurnId||!responseState?.userTurnId||
+                        responseState.userTurnId===commandBinding.userTurnId;
+                    const transitionFlags=Number(observation.failure||0)|
+                        (Number(observation.deep)<<3)|(Number(observation.incomplete)<<4)|
+                        (Number(observation.generating)<<5)|(Number(observation.active)<<6)|
+                        (Number(!!context.waitForExistingGeneration)<<7)|(Number(pageActive)<<8)|
+                        (Number(phase==='transient-idle')<<9)|(Number(hasCommandBinding)<<10)|
+                        (Number(phase==='terminal')<<11)|(Number(bindingMatches)<<12)|
+                        (Number(!phase)<<13)|(Number(unlimited)<<14);
+                    const decision=jobs.waitTransition(job,lease,transitionFlags,requiredConfirmSamples,[
+                        phase,responseState?.userTurnId||null,responseState?.assistantTurnId||null,
+                        String(responseState?.source||''),String(state.researchStatusPreview||'')
+                    ]);
+                    if(decision==null){
+                        resolve({ok:false,error:'Native response transition unavailable.',details:{failureClass:'non-retryable'}});return;
+                    }
+                    const action=decision&255;
+                    sawGenerating=!!(decision&(1<<11));
+                    sawDeepResearch=!!(decision&(1<<12));
+                    if(decision&(1<<14))updateRunningJobsStorage();
+                    if(action>=17&&action<=21){finishObservationFailure(action,state,responseState);return;}
+                    if(action===32){
+                        const deepResearchActive=observation.deep;
+                        const incompleteToolTurn=observation.incomplete;
+                        const responsePhase=incompleteToolTurn?'incomplete-tool':(phase||'active');
+                        if(decision&(1<<9)){
+                            logQueueEvent(tabId,'info','Deep research activity detected for '+waitLabel+'.',{
+                                commandNumber:context.commandNumber||0,totalMessages:context.totalMessages||0,
+                                elapsedMs:Date.now()-startedAt,matchedResearchMarker:state.matchedResearchMarker||'',
+                                researchPreviewLength:String(state.researchStatusPreview||'').length
+                            });
+                        }
+                        if(decision&(1<<10)){
+                            logQueueEvent(tabId,'info','ChatGPT is responding for '+waitLabel+'.',{
+                                commandNumber:context.commandNumber||0,totalMessages:context.totalMessages||0,
+                                elapsedMs:Date.now()-startedAt,commandId:commandBinding.commandId||job.commandId||'',
+                                userTurnId:responseState?.userTurnId||commandBinding.userTurnId||null,
+                                responsePhase
+                            });
+                        }
+                        if(decision&(1<<15)){
+                            logQueueEvent(tabId,'info','Still waiting for '+waitLabel+'.',{
+                                commandNumber:context.commandNumber||0,totalMessages:context.totalMessages||0,
+                                elapsedSeconds:Math.round((Date.now()-startedAt)/1000),generating:!!state.generating,
+                                deepResearchActive,sawGenerating,sawDeepResearch,responsePhase,settings:queueSettings
+                            });
+                        }
                         return;
                     }
-
-                    if (failure === 2) {
-                        clearInterval(checkInterval);
-                        resolve({
-                            ok: false,
-                            isDeliveryTimeout: false,
-                            error: 'ChatGPT conversation reached maximum length.',
-                            details: buildWaitDetails({
-                                failureClass: 'conversation-max-length',
-                                conversationCapacityReached: true,
-                                requiresNewConversation: true,
-                                state,
-                                responseState
-                            })
-                        });
+                    const confirmed=!!(decision&256);
+                    if(action===1)return;
+                    if(action===2){
+                        if(confirmed)resolve({ok:true,details:{waitedForExistingGeneration:true,elapsedMs:Date.now()-startedAt,
+                            sawGenerating,sawDeepResearch,settings:queueSettings,state,responseState}});
                         return;
                     }
-
-                    if (failure === 3) {
-                        clearInterval(checkInterval);
-                        resolve({
-                            ok: false,
-                            isDeliveryTimeout: false,
-                            error: 'ChatGPT showed an error or retry state.',
-                            details: buildWaitDetails({
-                                failureClass: state.hasTryAgainButton || responseState?.source === 'retry-visible' ? 'retry-visible' : 'generation-error',
-                                providerState: summarizeProviderState(state, responseState),
-                                state,
-                                responseState
-                            })
-                        });
-                        return;
-                    }
-
-                    if (failure === 4) {
-                        clearInterval(checkInterval);
-                        resolve({
-                            ok: false,
-                            error: 'ChatGPT is waiting for the user.',
-                            details: buildWaitDetails({
-                                failureClass: 'waiting-for-user',
-                                state,
-                                responseState
-                            })
-                        });
-                        return;
-                    }
-
-                    if (failure === 5) {
-                        clearInterval(checkInterval);
-                        resolve({
-                            ok: false,
-                            error: 'The ChatGPT response was interrupted.',
-                            details: buildWaitDetails({
-                                failureClass: 'interrupted',
-                                state,
-                                responseState
-                            })
-                        });
-                        return;
-                    }
-
-                const deepResearchActive=observation.deep;
-                const researchPreview = String(state.researchStatusPreview || '');
-
-                const incompleteToolTurn=observation.incomplete;
-                const responseIsActive=observation.active;
-                if(responseIsActive){
-                    const progress=jobs.waitProgress(job,lease,
-                        Number(observation.generating)|(Number(deepResearchActive)<<1)|4|
-                        (Number(!!state.generating||phase==='active'||incompleteToolTurn)<<3),researchPreview);
-                    if(progress==null){resolve({ok:false,error:'Native research progress unavailable.',details:{failureClass:'non-retryable'}});return;}
-                    if(progress&1){
-                        logQueueEvent(tabId,'info','Deep research activity detected for '+waitLabel+'.',{
-                            commandNumber:context.commandNumber||0,totalMessages:context.totalMessages||0,
-                            elapsedMs:Date.now()-startedAt,matchedResearchMarker:state.matchedResearchMarker||'',
-                            researchPreviewLength:researchPreview.length
-                        });
-                    }
-                    if(progress&2){
-                        logQueueEvent(tabId,'info','ChatGPT is responding for '+waitLabel+'.',{
-                            commandNumber:context.commandNumber||0,totalMessages:context.totalMessages||0,
-                            elapsedMs:Date.now()-startedAt,commandId:commandBinding.commandId||job.commandId||'',
+                    if(action===3)return;
+                    if(action===4){
+                        if(confirmed)resolve({ok:true,details:buildWaitDetails({
+                            terminalAckSource:job.terminalAckSource,
                             userTurnId:responseState?.userTurnId||commandBinding.userTurnId||null,
-                            responsePhase:incompleteToolTurn?'incomplete-tool':(phase||'active')
-                        });
-                    }
-                    sawGenerating=!!(progress&4);
-                    sawDeepResearch=!!(progress&8);
-                    jobs.transaction(job,15,Number(hasCommandBinding),{lastResponsePhase:incompleteToolTurn?'incomplete-tool':(phase||'active'),assistantTurnId:responseState?.assistantTurnId||null});
-                    persistWaitSignals();
-
-                    if (waitNative(5)===1) {
-                        logQueueEvent(tabId, 'info', `Still waiting for ${waitLabel}.`, {
-                            commandNumber: context.commandNumber || 0,
-                            totalMessages: context.totalMessages || 0,
-                            elapsedSeconds: Math.round((Date.now() - startedAt) / 1000),
-                            generating: !!state.generating,
-                            deepResearchActive,
-                            sawGenerating,
-                            sawDeepResearch,
-                            responsePhase: incompleteToolTurn ? 'incomplete-tool' : (phase || 'active'),
-                            settings: queueSettings
-                        });
-                    }
-
-                    return;
-                }
-
-                if (phase && phase !== job.lastResponsePhase) {
-                    logQueueEvent(tabId, 'info', `Command response phase changed to ${phase}.`, {
-                        commandNumber: context.commandNumber || 0,
-                        commandId: commandBinding.commandId || job.commandId || '',
-                        userTurnId: responseState?.userTurnId || commandBinding.userTurnId || null,
-                        assistantTurnId: responseState?.assistantTurnId || null,
-                        responsePhase: phase,
-                        source: responseState?.source || ''
-                    });
-                    jobs.transaction(job,15,0,{lastResponsePhase:phase});
-                }
-
-                const pageIsIdle = !state.generating && !deepResearchActive && phase !== 'active' && !incompleteToolTurn;
-
-                const bindingMatches = !commandBinding.userTurnId || !responseState?.userTurnId ||
-                    responseState.userTurnId === commandBinding.userTurnId;
-                const settleFlags = Number(!!context.waitForExistingGeneration) | (Number(!pageIsIdle)<<1) |
-                    (Number(phase === 'transient-idle')<<2) | (Number(hasCommandBinding)<<3) |
-                    (Number(phase === 'terminal')<<4) | (Number(bindingMatches)<<5) |
-                    (Number(!!(sawGenerating || sawDeepResearch))<<6) | (Number(!phase)<<7) |
-                    (Number(incompleteToolTurn)<<8);
-                const settlement=waitNative(8,settleFlags,Math.min(32767,Math.max(1,Math.ceil(requiredConfirmSamples))));
-                if(settlement==null){clearInterval(checkInterval);resolve({ok:false,error:'Native response settlement unavailable.',details:{failureClass:'non-retryable'}});return;}
-                const settle=settlement&255,confirmed=!!(settlement&256);
-                if (settle === 1 || settle === 2) {
-                    if (settle === 1) {
-                        persistWaitSignals();
+                            assistantTurnId:job.assistantTurnId,responsePhase:'terminal',state,responseState
+                        })});
                         return;
                     }
-                    persistWaitSignals();
-                    if (confirmed) {
-                        resolve({
-                            ok: true,
-                            details: {
-                                waitedForExistingGeneration: true,
-                                elapsedMs: Date.now() - startedAt,
-                                sawGenerating,
-                                sawDeepResearch,
-                                settings: queueSettings,
-                                state,
-                                responseState
-                            }
-                        });
-                    }
-                    return;
-                }
-
-                if (settle === 3) {
-                    jobs.transaction(job,15,0,{lastResponsePhase:phase||'transient-idle'});
-                    persistWaitSignals();
-                    return;
-                }
-
-                if (settle === 4) {
-                    jobs.transaction(job,15,confirmed?2:0,{lastResponsePhase:'terminal',
-                        assistantTurnId:responseState?.assistantTurnId||null,terminalAckSource:responseState?.source||'bound-assistant-turn'});
-                    persistWaitSignals();
-                    if (confirmed) {
-                        resolve({
-                            ok: true,
-                            details: buildWaitDetails({
-                                terminalAckSource: job.terminalAckSource,
-                                userTurnId: responseState?.userTurnId || commandBinding.userTurnId || null,
-                                assistantTurnId: job.assistantTurnId,
-                                responsePhase: 'terminal',
-                                state,
-                                responseState
-                            })
-                        });
-                    }
-                    return;
-                }
-
-                if (settle === 5) {
-                    persistWaitSignals();
-                    if (confirmed) {
-                        resolve({
-                            ok: true,
-                            details: buildWaitDetails({
-                                terminalAckSource: 'idle-after-generation',
-                                state,
-                                responseState
-                            })
-                        });
-                    }
-                    return;
-                }
-
-                if (queueSettings.queueUnlimitedRetryWait && waitNative(5)===1) {
-                    logQueueEvent(tabId, 'info', `Unlimited wait mode is still waiting for ${waitLabel}.`, {
-                        commandNumber: context.commandNumber || 0,
-                        totalMessages: context.totalMessages || 0,
-                        elapsedSeconds: Math.round((Date.now() - startedAt) / 1000),
-                        generating: !!state.generating,
-                        deepResearchActive,
-                        sawGenerating,
-                        sawDeepResearch,
-                        responsePhase: phase || 'pending',
-                        settings: queueSettings
-                    });
-                }
-                }).catch((executionError) => {
-                    if (settled) {
+                    if(action===5){
+                        if(confirmed)resolve({ok:true,details:buildWaitDetails({
+                            terminalAckSource:'idle-after-generation',state,responseState
+                        })});
                         return;
                     }
-                    clearInterval(checkInterval);
-                    resolve({
-                        ok: false,
-                        error: executionError.message || 'Could not read ChatGPT tab.',
-                        details: buildWaitDetails({
-                            failureClass: 'transient',
-                            error: serializeError(executionError)
-                        })
-                    });
-                }).finally(() => {
-                    waitNative(2);
-                });
-            } catch (error) {
+                    if(unlimited&&(decision&(1<<15))){
+                        const deepResearchActive=observation.deep;
+                        logQueueEvent(tabId,'info','Unlimited wait mode is still waiting for '+waitLabel+'.',{
+                            commandNumber:context.commandNumber||0,totalMessages:context.totalMessages||0,
+                            elapsedSeconds:Math.round((Date.now()-startedAt)/1000),generating:!!state.generating,
+                            deepResearchActive,sawGenerating,sawDeepResearch,responsePhase:phase||'pending',settings:queueSettings
+                        });
+                    }
+                }).catch(executionError=>{
+                    if(settled)return;
+                    resolve({ok:false,error:executionError.message||'Could not read ChatGPT tab.',
+                        details:buildWaitDetails({failureClass:'transient',error:serializeError(executionError)})});
+                }).finally(()=>{waitNative(2);});
+            }catch(error){
                 waitNative(2);
-                clearInterval(checkInterval);
-                resolve({
-                    ok: false,
-                    error: error?.message || 'Could not inspect ChatGPT response state.',
-                    details: buildWaitDetails({
-                        failureClass: 'transient',
-                        error: serializeError(error)
-                    })
-                });
+                resolve({ok:false,error:error?.message||'Could not inspect ChatGPT response state.',
+                    details:buildWaitDetails({failureClass:'transient',error:serializeError(error)})});
             }
         };
-        checkInterval = setInterval(pollGeneration, checkIntervalMs);
-        if (!context.waitForExistingGeneration) {
-            pollGeneration();
-        }
+        checkInterval=setInterval(pollGeneration,checkIntervalMs);
+        if(!context.waitForExistingGeneration)pollGeneration();
     });
 }
+
 
 function getWaitContextLabel(context = {}) {
     if (context.waitForExistingGeneration) {

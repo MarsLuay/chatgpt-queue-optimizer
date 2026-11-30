@@ -914,6 +914,21 @@ mod live_state {
         }
         Some(out)
     }
+    // Five length-prefixed JSON values: phase, user turn, assistant turn,
+    // response source and research preview. The frame is wiped after use.
+    fn wait_frame(input:&[u8])->Option<[&[u8];5]>{
+        let mut at=0usize;
+        let mut values:[&[u8];5]=[&[];5];
+        for value in values.iter_mut(){
+            let len=u32::from_le_bytes(input.get(at..at+4)?.try_into().ok()?) as usize;
+            at=at.checked_add(4)?;
+            let end=at.checked_add(len)?;
+            *value=input.get(at..end)?;
+            at=end;
+        }
+        if at!=input.len(){return None;}
+        Some(values)
+    }
     impl Job {
         fn get(&self,name:&str)->&[u8]{self.fields[field(name)].as_deref().unwrap_or(NULL)}
         fn set(&mut self,name:&str,value:&[u8]){
@@ -1302,6 +1317,126 @@ mod live_state {
             };
             job.wait=Some(wait);
             if dirty{self.changed(id);}
+            result
+        }
+        // One native response transition consumes a complete browser observation.
+        // The host supplies facts and performs browser/storage effects; Rust owns
+        // failure precedence, activity tracking, settlement samples and job state.
+        // Result low byte: 17..21 failure, 32 active, otherwise settlement 1..5.
+        // Bits: 8 confirmed, 9 first research, 10 first response,
+        // 11 saw generating, 12 saw research, 13 preview changed,
+        // 14 checkpoint changed, 15 heartbeat due.
+        fn wait_transition(&mut self,id:u32,token:u32,flags:u32,needed:u32,now:f64)->u32{
+            let mut input=std::mem::take(&mut self.input);
+            let result=(||{
+                if !now.is_finite()||now<0.0{return u32::MAX;}
+                let Some([phase,user,assistant,source,preview])=wait_frame(&input)else{return u32::MAX;};
+                if preview.len()<2||preview.first()!=Some(&b'"')||preview.last()!=Some(&b'"'){return u32::MAX;}
+                let Some(job)=self.jobs.get_mut(&id)else{return u32::MAX;};
+                if !job.truth("isRunning")||job.truth("isPaused")||job.truth("isStopped"){return u32::MAX;}
+                let Some(current)=job.wait.as_ref()else{return u32::MAX;};
+                if token==0||current.token!=token||!current.polling{return u32::MAX;}
+                let mut wait=job.wait.take().unwrap();
+                let mut dirty=false;
+                if present(user)&&!job.truth("submittedUserTurnId"){
+                    job.set("submittedUserTurnId",user);dirty=true;
+                }
+                if present(assistant)&&job.get("assistantTurnId")!=assistant{
+                    job.set("assistantTurnId",assistant);dirty=true;
+                }
+                if present(phase)&&job.get("lastResponsePhase")!=phase{
+                    job.set("lastResponsePhase",phase);dirty=true;
+                }
+
+                let failure=flags&7;
+                let mut result;
+                if (1..=5).contains(&failure){
+                    result=16+failure;
+                }else if flags&(1<<6)!=0{
+                    let old_generating=job.get("sawGenerating")==TRUE;
+                    let old_research=job.get("sawDeepResearch")==TRUE;
+                    let generating=old_generating||flags&(1<<5)!=0;
+                    let research=old_research||flags&(1<<3)!=0;
+                    let first_research=!old_research&&flags&(1<<3)!=0;
+                    let first_response=!old_generating;
+                    if generating&&!old_generating{job.set("sawGenerating",TRUE);dirty=true;}
+                    if research&&!old_research{job.set("sawDeepResearch",TRUE);dirty=true;}
+                    let preview_changed=wait.research_progress(preview.to_vec(),first_research||flags&(1<<5)!=0);
+                    if preview_changed{
+                        let timestamp=now.to_string();
+                        if job.get("lastResearchProgressAt")!=timestamp.as_bytes(){
+                            job.set("lastResearchProgressAt",timestamp.as_bytes());dirty=true;
+                        }
+                    }
+                    wait.sample(0,1);
+                    let response_phase=if flags&(1<<4)!=0{b"\"incomplete-tool\"".as_slice()}
+                        else if present(phase){phase}else{b"\"active\"".as_slice()};
+                    if job.get("lastResponsePhase")!=response_phase{
+                        job.set("lastResponsePhase",response_phase);dirty=true;
+                    }
+                    if flags&(1<<10)!=0&&job.get("deliveryState")!=b"\"active-response\""{
+                        job.set("deliveryState",b"\"active-response\"");dirty=true;
+                    }
+                    let heartbeat=wait.progress_log(now)!=0;
+                    result=32|((first_research as u32)<<9)|((first_response as u32)<<10)|
+                        ((generating as u32)<<11)|((research as u32)<<12)|
+                        ((preview_changed as u32)<<13)|((heartbeat as u32)<<15);
+                }else{
+                    let seen=job.get("sawGenerating")==TRUE||job.get("sawDeepResearch")==TRUE;
+                    let settle_flags=((flags>>7)&1)|(((flags>>8)&1)<<1)|
+                        (((flags>>9)&1)<<2)|(((flags>>10)&1)<<3)|
+                        (((flags>>11)&1)<<4)|(((flags>>12)&1)<<5)|
+                        ((seen as u32)<<6)|(((flags>>13)&1)<<7)|
+                        (((flags>>4)&1)<<8);
+                    let settlement=wait.settle(settle_flags,needed.clamp(1,32767));
+                    let action=settlement&255;
+                    let confirmed=settlement&256!=0;
+                    if action==3{
+                        let next=if present(phase){phase}else{b"\"transient-idle\"".as_slice()};
+                        if job.get("lastResponsePhase")!=next{job.set("lastResponsePhase",next);dirty=true;}
+                    }else if action==4{
+                        if job.get("lastResponsePhase")!=b"\"terminal\""{
+                            job.set("lastResponsePhase",b"\"terminal\"");dirty=true;
+                        }
+                        if present(assistant)&&job.get("assistantTurnId")!=assistant{
+                            job.set("assistantTurnId",assistant);dirty=true;
+                        }
+                        let ack=if present(source){source}else{b"\"bound-assistant-turn\"".as_slice()};
+                        if job.get("terminalAckSource")!=ack{job.set("terminalAckSource",ack);dirty=true;}
+                        if confirmed{
+                            if job.get("currentPhase")!=b"\"terminal\""{
+                                job.set("currentPhase",b"\"terminal\"");dirty=true;
+                            }
+                            if job.get("deliveryState")!=b"\"terminal-awaiting-bookkeeping\""{
+                                job.set("deliveryState",b"\"terminal-awaiting-bookkeeping\"");dirty=true;
+                            }
+                        }
+                    }
+                    let heartbeat=flags&(1<<14)!=0&&wait.progress_log(now)!=0;
+                    result=action|((confirmed as u32)<<8)|((heartbeat as u32)<<15);
+                }
+
+                if job.get("sawGenerating")==TRUE{result|=1<<11;}
+                if job.get("sawDeepResearch")==TRUE{result|=1<<12;}
+                let action=result&255;
+                if failure==0&&(flags&(1<<6)!=0||(1..=5).contains(&action)){
+                    let signature=["sawGenerating","sawDeepResearch","currentPhase","deliveryState","lastResponsePhase",
+                        "submittedUserTurnId","assistantTurnId","submissionAckSource","terminalAckSource"]
+                        .map(|name|job.get(name));
+                    if wait.persist(false,now,&signature){
+                        let timestamp=now.to_string();
+                        if job.get("updatedAt")!=timestamp.as_bytes(){
+                            job.set("updatedAt",timestamp.as_bytes());dirty=true;
+                        }
+                        result|=1<<14;
+                    }
+                }
+                job.wait=Some(wait);
+                if dirty{self.changed(id);}
+                result
+            })();
+            input.fill(0);
+            if input.capacity()<=256*1024{self.input=input;}
             result
         }
         // Admission, state/deadline reads and acquiring the poll lock are
@@ -1882,6 +2017,10 @@ mod live_state {
     #[no_mangle]
     pub extern "C" fn cpo_live_wait(id:u32,token:u32,op:u32,a:u32,b:u32,now:f64)->u32{
         STORE.with(|s|s.borrow_mut().wait_control(id,token,op,a,b,now))
+    }
+    #[no_mangle]
+    pub extern "C" fn cpo_live_wait_transition(id:u32,token:u32,flags:u32,needed:u32,now:f64)->u32{
+        STORE.with(|s|s.borrow_mut().wait_transition(id,token,flags,needed,now))
     }
     #[no_mangle]
     pub extern "C" fn cpo_live_rollover(id:u32,stage:u32,observed:u32)->u32{

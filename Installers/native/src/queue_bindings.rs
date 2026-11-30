@@ -600,6 +600,26 @@ const HOST:&str=r####"(() => {
                     }finally{e.cpo_live_wipe();}
                 });
             },
+            waitTransition(job,token,flags,needed,values,now=Date.now()){
+                const id=ids.get(job);
+                if(!id||handles.get(ownerTabs.get(job))!==job)return null;
+                return native(e=>{
+                    if(!Array.isArray(values)||values.length!==5)return null;
+                    const encoded=values.map(value=>encoder.encode(JSON.stringify(value)));
+                    const length=encoded.reduce((sum,bytes)=>sum+4+bytes.length,0);
+                    if(length>64*1024*1024)return null;
+                    const ptr=e.cpo_live_input(length)>>>0;if(!ptr)return null;
+                    const view=new DataView(e.memory.buffer,ptr,length);
+                    const out=new Uint8Array(e.memory.buffer,ptr,length);
+                    let offset=0;
+                    for(const bytes of encoded){
+                        view.setUint32(offset,bytes.length,true);offset+=4;
+                        out.set(bytes,offset);offset+=bytes.length;
+                    }
+                    const result=e.cpo_live_wait_transition(id,token,flags,needed,now)>>>0;
+                    return result===NONE?null:result;
+                });
+            },
             target(job,identity,now=Date.now()){
                 const id=ids.get(job);
                 if(!id||handles.get(ownerTabs.get(job))!==job)return null;
