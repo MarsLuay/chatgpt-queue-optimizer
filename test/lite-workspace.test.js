@@ -66,7 +66,7 @@ test('Lite imports and queues only within the selected Firefox container', async
         default: throw new Error('Unexpected browser operation ' + method);
         }
     };
-    // The generated host injects only the sidebar collector into an open tab.
+    // The generated host injects the sidebar collector and usage reader into a matching account tab.
     let usagePayload = {
         plan_type:'plus',
         rate_limit:{
@@ -90,8 +90,14 @@ test('Lite imports and queues only within the selected Firefox container', async
             Option: function Option(text, value) { this.text = text; this.value = value; },
             location: { origin:'https://chatgpt.com' },
             fetch: async (url, options) => {
-                assert.equal(url, 'https://chatgpt.com/backend-api/wham/usage');
                 assert.equal(options.credentials, 'include');
+                if (url === 'https://chatgpt.com/api/auth/session') {
+                    return { ok:true, status:200, json:async () => ({accessToken:'ephemeral-session-token',account:{id:'acct-test'}}) };
+                }
+                assert.equal(url, 'https://chatgpt.com/backend-api/wham/usage');
+                if (!options.headers?.authorization) return { ok:false, status:401 };
+                assert.equal(options.headers.authorization, 'Bearer ephemeral-session-token');
+                assert.equal(options.headers['ChatGPT-Account-Id'], 'acct-test');
                 return { ok:true, status:200, json:async () => usagePayload };
             },
             setInterval: () => 1, clearInterval: () => {},

@@ -159,12 +159,39 @@ const HOST: &str = r####"(() => {
 
     async function readChatGPTUsageInPage() {
         try {
-            const response = await fetch(new URL('/backend-api/wham/usage', location.origin).href, {
+            const usageUrl = new URL('/backend-api/wham/usage', location.origin).href;
+            const requestOptions = {
                 method: 'GET',
                 credentials: 'include',
                 cache: 'no-store',
                 headers: { accept: 'application/json' }
-            });
+            };
+            let response = await fetch(usageUrl, requestOptions);
+            if (response.status === 401 || response.status === 403) {
+                // Keep the short-lived session token inside the page context.
+                // Only parsed quota fields are returned to the extension.
+                const sessionResponse = await fetch(new URL('/api/auth/session', location.origin).href, {
+                    method: 'GET',
+                    credentials: 'include',
+                    cache: 'no-store',
+                    headers: { accept: 'application/json' }
+                });
+                if (sessionResponse.ok) {
+                    const session = await sessionResponse.json();
+                    const accessToken = session?.accessToken ?? session?.access_token ?? session?.tokens?.access_token ?? null;
+                    const accountId = session?.account?.id ?? session?.account_id ?? session?.accountId ?? null;
+                    if (accessToken) {
+                        const headers = { accept: 'application/json', authorization: 'Bearer ' + accessToken };
+                        if (accountId) headers['ChatGPT-Account-Id'] = String(accountId);
+                        response = await fetch(usageUrl, {
+                            method: 'GET',
+                            credentials: 'include',
+                            cache: 'no-store',
+                            headers
+                        });
+                    }
+                }
+            }
             if (!response.ok) return { ok: false, status: response.status };
             const data = await response.json();
             const rateSource = data?.rate_limit ?? data?.rate_limits ?? data?.rateLimit ?? {};
