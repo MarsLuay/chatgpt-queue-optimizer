@@ -835,7 +835,7 @@ test('ChatGPT compatibility diagnostics distinguish empty conversations from mis
 });
 
 test('ChatGPT message and generation diagnostics report matched canonical signals', () => {
-    const chatgpt = getProvider('chatgpt');
+    const chatgpt = nativeFixture.attach(getProvider('chatgpt'));
     const composer = new MockTestElement('textarea', { id: 'prompt-textarea' });
     const turn = new MockTestElement('article', {
         'data-testid': 'conversation-turn-1',
