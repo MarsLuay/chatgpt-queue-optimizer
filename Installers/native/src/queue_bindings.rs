@@ -1147,15 +1147,6 @@ const HOST:&str=r####"(() => {
         }
         return {userTurns,assistantTurns,latestUserTurnId:latestUserTurnId||null,latestAssistantTurnId:latestAssistantTurnId||null,matchedUserTurnId:matchedUserTurnId||null};
     }
-    function genericProviderResponse(binding,generation,assistantObserved=false,assistantCompleted=false){
-        const flags=Number(!!(generation.conversationCapacityReached||generation.requiresNewConversation))|
-            (Number(!!generation.hasError)<<2)|(Number(!!generation.hasDeliveryTimedOut)<<3)|(Number(!!generation.hasTryAgainButton)<<4)|
-            (Number(assistantCompleted)<<8)|(Number(!!generation.generating)<<9)|(Number(!!generation.deepResearchActive)<<10);
-        const v=batch(36,[flags,Number(assistantObserved),binding.userTurnId||'',binding.assistantTurnId||'',binding.conversationId||'']);
-        if(v?.length!==6)return null;
-        const bits=Number(v[2]);
-        return {needsAssistant:!!(bits&8),state:{phase:v[0],source:v[1],generating:!!(bits&1),deepResearchActive:!!(bits&2),hasCompletedAssistant:!!(bits&4),userTurnId:v[3]||null,assistantTurnId:v[4]||null,conversationId:v[5]||null}};
-    }
     function providerBoundResponse(snapshot,binding,generation){
         const flags=Number(!!(generation.conversationCapacityReached||generation.requiresNewConversation))|
             (Number(!!generation.hasError)<<2)|(Number(!!generation.hasDeliveryTimedOut)<<3)|(Number(!!generation.hasTryAgainButton)<<4)|
@@ -1185,15 +1176,37 @@ const HOST:&str=r####"(() => {
         const v=batch(28,[provider,status,alerts,Number(assistantError)]);
         return v?.length===7?{statusText:v[0],research:v[1],error:v[2],snippet:v[3],deep:v[4]==='1',timeout:v[5]==='1',capacity:v[6]==='1'}:null;
     }
-    function providerGenerationState(provider,status,alerts,flags){
-        const v=batch(30,[provider,status,alerts,flags]);
-        if(v?.length!==9)return null;
-        const state=Number(v[7]),facts=Number(v[8]);
-        return {statusText:v[0],research:v[1],error:v[2],snippet:v[3],timeout:v[5]==='1',capacity:v[6]==='1',
-            generating:!!(state&1),deepResearchActive:!!(state&2),statusUnknown:!!(state&4),compatibilityState:state&24?'error':state&32?'active':'unknown',
-            hasActiveToolOrResearch:!!(facts&1),hasKnownError:!!(facts&2),hasTryAgainButton:!!(facts&4)};
+    // One typed interface for browser-derived generation, command-response
+    // and wait observations. JavaScript marshals facts; Rust normalizes them.
+    function responseObservation(mode,fields){
+        const result=batch(42,[mode,...fields]);
+        if(!result)return null;
+        switch(Number(mode)){
+            case 0:{
+                if(result.length!==9)return null;
+                const state=Number(result[7]),facts=Number(result[8]);
+                return {statusText:result[0],research:result[1],error:result[2],snippet:result[3],
+                    deep:result[4]==='1',timeout:result[5]==='1',capacity:result[6]==='1',
+                    generating:!!(state&1),deepResearchActive:!!(state&2),statusUnknown:!!(state&4),
+                    compatibilityState:state&24?'error':state&32?'active':'unknown',
+                    hasActiveToolOrResearch:!!(facts&1),hasKnownError:!!(facts&2),hasTryAgainButton:!!(facts&4)};
+            }
+            case 1:{
+                if(result.length!==6)return null;
+                const bits=Number(result[2]);
+                return {needsAssistant:!!(bits&8),state:{phase:result[0],source:result[1],
+                    generating:!!(bits&1),deepResearchActive:!!(bits&2),hasCompletedAssistant:!!(bits&4),
+                    userTurnId:result[3]||null,assistantTurnId:result[4]||null,conversationId:result[5]||null}};
+            }
+            case 2:{
+                if(result.length!==2)return null;
+                const bits=Number(result[1]);
+                return {failure:Number(result[0]),deep:!!(bits&1),incomplete:!!(bits&2),
+                    generating:!!(bits&4),active:!!(bits&8)};
+            }
+            default:return null;
+        }
     }
-    function providerDiagnostics(flags,count,valid){return batch(29,[flags,count,Number(valid)]);}
     function providerCatalog(id){
         if(!core)return null;
         if(catalogCache.has(id))return catalogCache.get(id);
@@ -1256,16 +1269,6 @@ const HOST:&str=r####"(() => {
         const fields=[];
         for(const group of groups)fields.push(limit,group.length,...group.map(v=>v?String(v):''));
         return batch(38,fields);
-    }
-    function waitObservation(state,response,aware){
-        const flags=Number(!!state.hasDeliveryTimedOut)|(Number(!!(state.conversationCapacityReached||state.requiresNewConversation))<<1)|
-            (Number(!!(state.hasError||state.hasTryAgainButton))<<2)|(Number(!!aware)<<3)|
-            (Number(!!state.deepResearchActive)<<4)|(Number(response?.toolTurnIncomplete===true)<<5)|(Number(!!state.generating)<<6);
-        const result=batch(37,[flags,response?.phase||'',response?.source||'',
-            typeof state.matchedError==='string'?state.matchedError:'',typeof state.errorSnippet==='string'?state.errorSnippet:'']);
-        if(result?.length!==2)return null;
-        const bits=Number(result[1]);
-        return {failure:Number(result[0]),deep:!!(bits&1),incomplete:!!(bits&2),generating:!!(bits&4),active:!!(bits&8)};
     }
     function diagnosticPick(...values){
         let flags=0;
@@ -1399,7 +1402,7 @@ const HOST:&str=r####"(() => {
         const settings=await globalThis.CpoBrowserApi.invoke('syncGet',{[extensionKey]:true});
         return settings?.[extensionKey];
     }
-    const api = { extensionKey, extensionAllowed, readExtensionPreference, alarmRoute, appendDiagnostic, diagnosticProviderSummary, diagnosticGroups, waitObservation, scheduledTransaction, scheduledRecoveryPlan, scheduledUpsertPlan, completedRunCount, workerCollection, backgroundWaitTimeout, genericProviderResponse, providerSurface, providerNavigation, providerTurnMetadata, invalidateProviderTurn, providerLastAssistant, providerGenerationState, providerMarker, providerButtons, providerGenerationText, providerDiagnostics, providerTurnSnapshot, providerBoundResponse, providerSemanticButton, classifyFailure, bindingDecision, scheduledMutation, sequenceName, validSequenceName, sequenceVariables, keyboardEvent, localDateParts, localDateMatches, localDateInput, timestampValid, timestampMath, batch, textBatch, scheduledSort, scheduledLookup, scheduledWithout, scheduledDue, identityKey, continuationHandoff, supportedTabs, popupStatus, popupRunningLabel, popupScheduledLabel, popupStats, providerCatalog, diagnosticText, diagnosticPick, sanitizeDiagnostic, createLiveJobs, load, fingerprint, confirmed, next, call, numeric, schedule, scheduleIdentity, restoreAction, providerHost, providerRoute, contains, serialize, projectDurable, deserializeDurable, trim, settings, installationDefaults, remaining, scheduledActions, sensitiveKey, eventCode, apiPath, tabDiscard, install, get status() { return status; } };
+    const api = { extensionKey, extensionAllowed, readExtensionPreference, alarmRoute, appendDiagnostic, diagnosticProviderSummary, diagnosticGroups, responseObservation, scheduledTransaction, scheduledRecoveryPlan, scheduledUpsertPlan, completedRunCount, workerCollection, backgroundWaitTimeout, providerSurface, providerNavigation, providerTurnMetadata, invalidateProviderTurn, providerLastAssistant, providerMarker, providerButtons, providerGenerationText, providerDiagnostics, providerTurnSnapshot, providerBoundResponse, providerSemanticButton, classifyFailure, bindingDecision, scheduledMutation, sequenceName, validSequenceName, sequenceVariables, keyboardEvent, localDateParts, localDateMatches, localDateInput, timestampValid, timestampMath, batch, textBatch, scheduledSort, scheduledLookup, scheduledWithout, scheduledDue, identityKey, continuationHandoff, supportedTabs, popupStatus, popupRunningLabel, popupScheduledLabel, popupStats, providerCatalog, diagnosticText, diagnosticPick, sanitizeDiagnostic, createLiveJobs, load, fingerprint, confirmed, next, call, numeric, schedule, scheduleIdentity, restoreAction, providerHost, providerRoute, contains, serialize, projectDurable, deserializeDurable, trim, settings, installationDefaults, remaining, scheduledActions, sensitiveKey, eventCode, apiPath, tabDiscard, install, get status() { return status; } };
     globalThis.CpoQueueEngine = api;
     if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })();

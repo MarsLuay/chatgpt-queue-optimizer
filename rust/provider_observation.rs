@@ -105,27 +105,7 @@ mod additional_provider_tests{
     }
 }
 
- // Complete generation decision: DOM facts plus native text observation.
- // Bits: stop=1, streaming=2, spinner=4, assistant error=8, retry=16.
- fn provider_generation_state(f:&[&[u16]])->Option<Vec<Vec<u16>>>{
-    if f.len()!=4{return None;}
-    let provider=number(f[0]) as u32;
-    let dom=number(f[3]) as u32;
-    let assistant=ascii(if dom&8!=0{"1"}else{"0"});
-    let mut result=provider_generation_text(&[f[0],f[1],f[2],&assistant])?;
-    let tool=!result[1].is_empty()||(provider==1&&dom&4!=0);
-    let capacity=eq(&result[6],"1");
-    let error=!result[2].is_empty();
-    let retry=dom&16!=0&&!capacity;
-    let flags=(dom&3)|(u32::from(tool)<<2)|(u32::from(error)<<3)|(u32::from(retry)<<4)|(u32::from(eq(&result[4],"1"))<<5)|(u32::from(capacity)<<6);
-    let state=super::cpo_generation_state(flags);
-    let facts=u32::from(tool)|(u32::from(error)<<1)|(u32::from(retry)<<2);
-    result.push(ascii(&state.to_string()));result.push(ascii(&facts.to_string()));
-    Some(result)
- }
-
-
-// Store only bounded metadata, never full prompts or browser object handles.
+ // Store only bounded metadata, never full prompts or browser object handles.
 const TURN_CACHE_LIMIT:usize=4096;
 const TURN_PREFIX:usize=128;
 struct TurnMetadata{role:u32,fingerprint:Vec<u16>,has_text:bool,error:Vec<u16>}
@@ -285,34 +265,3 @@ fn provider_navigation(f:&[&[u16]])->Option<Vec<Vec<u16>>>{
 }
 
 
-// Generic provider response projection, including whether the last-assistant
-// observation is required. Initial calls omit that observation; only an idle
-// response requests it. No text or DOM handles cross this boundary.
-fn generic_provider_response(f:&[&[u16]])->Option<Vec<Vec<u16>>>{
-    if f.len()!=5{return None;}
-    let flags=number(f[0]) as u32;
-    let observed=eq(f[1],"1");
-    let code=super::cpo_response_class(flags);
-    let (phase,source,bits)=match code{
-        1..=6=>("error",if flags&8!=0{"delivery-timeout"}else if flags&16!=0{"retry-visible"}else{"generation-error"},u32::from(flags&1024!=0)<<1),
-        10|12=>("active",if flags&1024!=0{"deep-research"}else{"generating"},u32::from(flags&512!=0)|(u32::from(flags&1024!=0)<<1)),
-        13=>("terminal","assistant-turn-completed",4),
-        _ if !observed=>("transient-idle","unknown-idle",8),
-        _=>("transient-idle","unknown-idle",0)
-    };
-    Some(vec![ascii(phase),ascii(source),ascii(&bits.to_string()),f[2].to_vec(),if bits&4!=0{f[3].to_vec()}else{Vec::new()},f[4].to_vec()])
-}
-#[cfg(test)]
-#[test]
-fn generic_response_observation_is_lazy(){
-    let run=|flags:&str,observed:&str|{
-        let fields=[flags,observed,"u","a","c"].map(ascii);
-        let refs=fields.iter().map(Vec::as_slice).collect::<Vec<_>>();
-        generic_provider_response(&refs).unwrap()
-    };
-    assert_eq!(run("0","0")[2],ascii("8"));
-    assert_eq!(run("0","1")[2],ascii("0"));
-    assert_eq!(run("256","1")[4],ascii("a"));
-    assert_eq!(run("512","0")[0],ascii("active"));
-    assert_eq!(run("520","0")[1],ascii("delivery-timeout"));
-}

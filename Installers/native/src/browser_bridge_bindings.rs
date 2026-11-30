@@ -1327,10 +1327,16 @@ const HOST:&str=r####"(() => {
         getCommandResponseState(doc,binding={},generationState=null){
             const generation=generationState||this.getGenerationState(doc);
             const queue=globalThis.CpoQueueEngine;
-            const initial=requireNative(queue?.genericProviderResponse(binding,generation));
+            const observe=(assistantObserved,assistantCompleted)=>requireNative(queue?.responseObservation(1,[
+                Number(!!(generation.conversationCapacityReached||generation.requiresNewConversation)),
+                Number(!!generation.hasError),Number(!!generation.hasDeliveryTimedOut),Number(!!generation.hasTryAgainButton),
+                Number(assistantObserved),Number(assistantCompleted),Number(!!generation.generating),Number(!!generation.deepResearchActive),
+                binding.userTurnId||'',binding.assistantTurnId||'',binding.conversationId||''
+            ]));
+            const initial=observe(false,false);
             if(!initial.needsAssistant)return initial.state;
             const assistant=this.getLastAssistantTurn(doc);
-            return requireNative(queue?.genericProviderResponse(binding,generation,true,!!(assistant?.isAssistant&&assistant?.hasCompletedText))).state;
+            return observe(true,!!(assistant?.isAssistant&&assistant?.hasCompletedText)).state;
         }
 
         getMainRoot(doc) {
@@ -1654,7 +1660,7 @@ const HOST:&str=r####"(() => {
             const turns=this.getConversationTurns(doc);
             const {flags,statusRaw,alerts,signals}=requireNative(this._nativeSelectorEngine?.providerObserveGeneration(this,doc,turns));
             const hasActiveStopButton=!!(flags&1),hasResultStreaming=!!(flags&2);
-            const {statusText,research:matchedResearchMarker,error:matchedError,snippet:errorSnippet,timeout:hasDeliveryTimedOut,capacity:conversationCapacityReached,generating,deepResearchActive,statusUnknown,compatibilityState,hasActiveToolOrResearch,hasKnownError,hasTryAgainButton}=requireNative(globalThis.CpoQueueEngine?.providerGenerationState(1,statusRaw,alerts,flags));
+            const {statusText,research:matchedResearchMarker,error:matchedError,snippet:errorSnippet,timeout:hasDeliveryTimedOut,capacity:conversationCapacityReached,generating,deepResearchActive,statusUnknown,compatibilityState,hasActiveToolOrResearch,hasKnownError,hasTryAgainButton}=requireNative(globalThis.CpoQueueEngine?.responseObservation(0,[1,statusRaw,alerts,flags]));
 
             const url = typeof location !== 'undefined' ? location.href : (doc.defaultView?.location?.href || '');
             const title = typeof document !== 'undefined' ? document.title : (doc.title || '');
@@ -1778,7 +1784,7 @@ const HOST:&str=r####"(() => {
     function externalGeneration(adapter,doc){
         if(!doc)return {generating:false,hasActiveStopButton:false,hasResultStreaming:false,hasActiveToolOrResearch:false,deepResearchActive:false,matchedResearchMarker:null,researchStatusPreview:null,hasError:false,hasTryAgainButton:false,errorSnippet:'',matchedError:'',url:'',title:''};
         const {flags,statusRaw,alerts}=requireNative(adapter._nativeSelectorEngine?.providerObserveGeneration(adapter,doc));
-        const {statusText,research:matchedResearchMarker,error:matchedError,snippet:errorSnippet,hasActiveToolOrResearch,hasKnownError,hasTryAgainButton,generating}=requireNative(globalThis.CpoQueueEngine?.providerGenerationState(PROVIDER_CODES[adapter.id],statusRaw,alerts,flags));
+        const {statusText,research:matchedResearchMarker,error:matchedError,snippet:errorSnippet,hasActiveToolOrResearch,hasKnownError,hasTryAgainButton,generating}=requireNative(globalThis.CpoQueueEngine?.responseObservation(0,[PROVIDER_CODES[adapter.id],statusRaw,alerts,flags]));
         return {generating,hasActiveStopButton:!!(flags&1),hasResultStreaming:!!(flags&2),hasActiveToolOrResearch,deepResearchActive:false,matchedResearchMarker,researchStatusPreview:statusText,hasError:hasKnownError,hasTryAgainButton,errorSnippet,matchedError,url:typeof location!=='undefined'?location.href:(doc.defaultView?.location?.href||''),title:typeof document!=='undefined'?document.title:(doc.title||'')};
     }
 

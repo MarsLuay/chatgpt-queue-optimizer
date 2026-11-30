@@ -2732,31 +2732,8 @@ mod presentation_batch {
         Some(Vec::new())
     }
     include!("provider_observation.rs");
-    fn delivery_timeout(text:&[u16])->bool{
-        let t=lower_ascii(text);let prefix=ascii("delivery time");let suffix=ascii("out");
-        for (i,v) in t.windows(prefix.len()).enumerate(){
-            if v!=prefix.as_slice(){continue;}
-            let mut rest=&t[i+prefix.len()..];
-            if rest.first()==Some(&100){rest=&rest[1..];while rest.first().is_some_and(|v|super::whitespace(*v)){rest=&rest[1..];}}
-            if rest.starts_with(&suffix){return true;}
-        }
-        false
-    }
-    fn wait_observation(f:&[&[u16]])->Option<Vec<Vec<u16>>>{
-        if f.len()!=5{return None;}
-        let flags=number(f[0]) as u32;let phase=f[1];let source=f[2];
-        let timeout=flags&1!=0||delivery_timeout(f[3])||delivery_timeout(f[4]);
-        let capacity=flags&2!=0||eq(source,"conversation-max-length");
-        let error=flags&4!=0||eq(phase,"error");
-        let failure=super::cpo_wait_failure((timeout as u32)|((capacity as u32)<<1)|((error as u32)<<2)
-            |((eq(phase,"waiting-for-user") as u32)<<3)|((eq(phase,"interrupted") as u32)<<4));
-        let deep=flags&24==24;
-        let incomplete=flags&32!=0||eq(source,"incomplete-tool-turn");
-        let generating=flags&64!=0||eq(phase,"active")||incomplete;
-        let result=(deep as u32)|((incomplete as u32)<<1)|((generating as u32)<<2)|(((generating||deep) as u32)<<3);
-        Some(vec![ascii(&failure.to_string()),ascii(&result.to_string())])
-    }
-    fn bounded_group(f:&[&[u16]])->Option<Vec<Vec<u16>>>{
+    mod response_observation { use super::*; include!("response_observation.rs"); }
+        fn bounded_group(f:&[&[u16]])->Option<Vec<Vec<u16>>>{
         let mut at=0;let mut out=Vec::new();
         while at<f.len(){
             let limit=number(*f.get(at)?) as usize;let count=number(*f.get(at+1)?) as usize;at+=2;
@@ -2827,15 +2804,21 @@ mod presentation_batch {
             27=>provider_buttons(f),
             28=>provider_generation_text(f),
             29=>provider_diagnostics(f),
-            30=>provider_generation_state(f),
+            30=>response_observation::execute(0,f),
             31=>turn_metadata_finish(f),
             32=>turn_metadata_lookup(f),
             33=>last_assistant_observation(f),
             34=>provider_surface(f),
             35=>provider_navigation(f),
-            36=>generic_provider_response(f),
-            37=>wait_observation(f),
+            36=>response_observation::execute(1,f),
+            37=>response_observation::execute(2,f),
             38=>bounded_group(f),
+            42=>{
+                let (mode,fields)=f.split_first()?;
+                let value=number(mode);
+                if !value.is_finite()||value.fract()!=0.0||!(0.0..=2.0).contains(&value){return None;}
+                response_observation::execute(value as u32,fields)
+            },
             39=>{ // One settings pass, preserving absent fields and defaults.
                 if f.len()%3!=0{return None;}
                 let mut out=Vec::new();

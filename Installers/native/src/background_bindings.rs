@@ -2622,7 +2622,13 @@ async function waitForTabResponse(tabId, context = {}) {
                     const state=response?.state||{};
                     const responseState=response?.responseState||null;
                     const phase=String(responseState?.phase||'');
-                    const observation=globalThis.CpoQueueEngine?.waitObservation(state,responseState,queueSettings.queueDeepResearchAware);
+                    const observation=globalThis.CpoQueueEngine?.responseObservation(2,[
+                        Number(!!state.hasDeliveryTimedOut),Number(!!(state.conversationCapacityReached||state.requiresNewConversation)),
+                        Number(!!(state.hasError||state.hasTryAgainButton)),Number(!!queueSettings.queueDeepResearchAware),
+                        Number(!!state.deepResearchActive),Number(responseState?.toolTurnIncomplete===true),Number(!!state.generating),
+                        phase,responseState?.source||'',typeof state.matchedError==='string'?state.matchedError:'',
+                        typeof state.errorSnippet==='string'?state.errorSnippet:''
+                    ]);
                     if(!observation){resolve({ok:false,error:'Native response classifier unavailable.',details:{failureClass:'non-retryable'}});return;}
                     const transitionFlags=Number(observation.failure||0)|
                         (Number(observation.deep)<<3)|(Number(observation.incomplete)<<4)|

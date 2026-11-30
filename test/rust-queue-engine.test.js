@@ -557,15 +557,15 @@ test('native semantic observation spans all supported providers',{skip},async()=
 test('native provider generation state resolves errors, capacity, retry and progress',{skip},async()=>{
     const {instance}=await WebAssembly.instantiate(fs.readFileSync(wasmPath),{});
     engine.install(instance.exports);
-    const deep=engine.providerGenerationState(1,' Deep research  ','',1);
+    const deep=engine.responseObservation(0,[1,' Deep research  ','',1]);
     assert.equal(deep.generating,true);
     assert.equal(deep.deepResearchActive,true);
     assert.equal(deep.statusText,'Deep research');
-    const capacity=engine.providerGenerationState(1,'','maximum length for this conversation',17);
+    const capacity=engine.responseObservation(0,[1,'','maximum length for this conversation',17]);
     assert.equal(capacity.capacity,true);
     assert.equal(capacity.hasTryAgainButton,false);
     assert.equal(capacity.error,'conversation-max-length');
-    const external=engine.providerGenerationState(2,'Thinking','There was an error',0);
+    const external=engine.responseObservation(0,[2,'Thinking','There was an error',0]);
     assert.equal(external.hasKnownError,true);
     assert.equal(external.deepResearchActive,false);
     assert.equal(external.research,'thinking');
@@ -627,16 +627,16 @@ test('generic provider response delegates lazy observation and complete projecti
     const {instance}=await WebAssembly.instantiate(fs.readFileSync(wasmPath),{});
     engine.install(instance.exports);
     const binding={userTurnId:'u',assistantTurnId:'a',conversationId:'c'};
-    assert.equal(engine.genericProviderResponse(binding,{}).needsAssistant,true);
-    const terminal=engine.genericProviderResponse(binding,{},true,true);
+    assert.equal(engine.responseObservation(1,[0,0,0,0,0,0,0,0,'u','a','c']).needsAssistant,true);
+    const terminal=engine.responseObservation(1,[0,0,0,0,1,1,0,0,'u','a','c']);
     assert.equal(terminal.needsAssistant,false);
     assert.equal(terminal.state.phase,'terminal');
     assert.equal(terminal.state.assistantTurnId,'a');
-    const error=engine.genericProviderResponse(binding,{hasDeliveryTimedOut:true,generating:true});
+    const error=engine.responseObservation(1,[0,0,1,0,0,0,1,0,'u','a','c']);
     assert.equal(error.needsAssistant,false);
     assert.equal(error.state.source,'delivery-timeout');
     assert.equal(error.state.generating,false);
-    assert.equal(engine.genericProviderResponse(binding,{generating:true}).state.phase,'active');
+    assert.equal(engine.responseObservation(1,[0,0,0,0,0,0,1,0,'u','a','c']).state.phase,'active');
 });
 
 test('bulk queue operations commit one revision and use native dispatch',{skip},async()=>{
@@ -825,8 +825,8 @@ test('native recovery effects, observations and compatibility normalization',{sk
     assert.equal(jobs.recoveryStep(job,4,true,0),5);assert.equal(jobs.recoveryStep(job,5,true,0),6);
     assert.equal(jobs.recoveryStep(job,6,false,2),7);assert.equal(jobs.recoveryStep(job,7,false,1),8);
     assert.equal(jobs.recoveryStep(job,8,false,0),13);
-    assert.equal(engine.waitObservation({matchedError:'Delivery timed out'},null,true).failure,1);
-    assert.equal(engine.waitObservation({}, {source:'incomplete-tool-turn'},true).active,true);
+    assert.equal(engine.responseObservation(2,[0,0,0,1,0,0,0,'','','Delivery timed out','']).failure,1);
+    assert.equal(engine.responseObservation(2,[0,0,0,1,0,1,0,'','incomplete-tool-turn','','']).active,true);
     assert.deepEqual(engine.diagnosticGroups([['','  one  two '],['abcdef']],5),['one …','abcd…']);
     assert.equal(engine.deserializeDurable({tabId:'0x8',queue:['x'],completedCount:' 0b10 '},1000,()=> 'run').value.completedCount,2);
     const rev=jobs.revision();jobs.transaction(job,15,0,{lastResponsePhase:'active'});assert.equal(jobs.revision(),rev+1);
