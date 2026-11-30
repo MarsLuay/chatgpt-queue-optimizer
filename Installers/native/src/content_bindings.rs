@@ -75,6 +75,7 @@ const HOST:&str=r####"(() => {
       this.nativeCoreLoading = null;
 
       this.provider = null;
+      this.extensionActive = false;
 
       this.initialization=this.init();
     }
@@ -100,18 +101,23 @@ const HOST:&str=r####"(() => {
     }
 
     async init() {
-      const ready=await globalThis.CpoQueueEngine?.load();
-      if(ready){
+      const engine=globalThis.CpoQueueEngine;
+      if(await engine?.load()){
         this.provider=this.resolveProvider();
-        if(this.provider)await this.loadRustBrowserEngine();
-      }
-      this.setupComposerQueueShortcut();
-      await this.loadConfig();
-
-      if (typeof document !== 'undefined' && document.readyState === 'loading') {
-        document.addEventListener('DOMContentLoaded', () => { this.bootstrapReady=Promise.resolve(this.bootstrap()); });
-      } else {
-        this.bootstrapReady=Promise.resolve(this.bootstrap());
+        await this.loadConfig();
+        let changed=false;
+        globalThis.chrome?.storage?.onChanged?.addListener((changes,area)=>{
+          if(area==='sync'&&changes[engine.extensionKey]){
+            changed=true;
+            this.applyExtensionPreference(changes[engine.extensionKey].newValue);
+          }
+        });
+        try {
+          const value=await engine.readExtensionPreference();
+          if(!changed)await this.applyExtensionPreference(value);
+        } catch (error) {
+          console.warn('CPO: Could not read extension setting.',error);
+        }
       }
 
       if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
@@ -122,11 +128,15 @@ const HOST:&str=r####"(() => {
           if(!code){
             // The only operation permitted without native routing is to
             // reveal content and report that the engine is unavailable.
-            if(message?.type==='TOGGLE_OPTIMIZER'&&this.config.enabled){
+            if(this.extensionActive&&message?.type==='TOGGLE_OPTIMIZER'&&this.config.enabled){
               this.config.enabled=false;this.unbindOptimizer();this.saveConfig();
               sendResponse({success:true,enabled:false});return;
             }
             sendResponse({ok:false,safe:false,error:'Required Rust event router unavailable or unknown message.'});return;
+          }
+          if(!queue.extensionAllowed(!this.extensionActive,2,code)){
+            sendResponse({ok:false,safe:false,error:'The extension is turned off.'});
+            return;
           }
           const kind=queue.call('cpo_content_event_kind',[code]);
           if(kind==null){sendResponse({ok:false,safe:false,error:'Native event classification failed.'});return;}
@@ -141,6 +151,25 @@ const HOST:&str=r####"(() => {
 
         });
       }
+    }
+
+    async applyExtensionPreference(value) {
+      const enabled=globalThis.CpoQueueEngine?.extensionAllowed(value)===true;
+      if(enabled===this.extensionActive)return;
+      this.extensionActive=enabled;
+      if(!enabled){
+        this.state.rootObserver?.disconnect();
+        this.state.rootObserver=null;
+        this.unbindOptimizer();
+        return;
+      }
+
+      if(!await this.loadRustBrowserEngine()||!this.extensionActive)return;
+      const start=()=>{
+        if(this.extensionActive)this.bootstrapReady=Promise.resolve(this.bootstrap());
+      };
+      if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',start,{once:true});
+      else start();
     }
 
     async loadConfig() {
@@ -360,7 +389,7 @@ const HOST:&str=r####"(() => {
     }
 
     bootstrap() {
-      if(!this.provider||!this.browserEngine?.exports)return;
+      if(!this.extensionActive||!this.provider||!this.browserEngine?.exports)return;
       this.setupComposerQueueShortcut();
       this.setupRouteWatcher();
 
@@ -453,13 +482,14 @@ const HOST:&str=r####"(() => {
     }
 
     setupRouteWatcher() {
-      if (this.state.routeWatcherAttached) return;
       const win = typeof window !== 'undefined' ? window : null;
       if (!win) return;
 
       const notify = () => this.handleRouteChange();
-      win.addEventListener('popstate', notify);
-      win.addEventListener('hashchange', notify);
+      if(!this.state.routeWatcherAttached){
+        win.addEventListener('popstate', notify);
+        win.addEventListener('hashchange', notify);
+      }
 
       if (win.history && !cpoHistoryPatched) {
         const wrap = (method) => {
@@ -498,7 +528,7 @@ const HOST:&str=r####"(() => {
     }
 
     handleRouteChange(force = false) {
-      if (!this.provider?.supportsOptimizer) return;
+      if (!this.extensionActive || !this.provider?.supportsOptimizer) return;
 
       const surface = this.getCurrentSurface();
       const nextKey = surface.key;
@@ -739,7 +769,7 @@ const HOST:&str=r####"(() => {
     }
 
     async bindOptimizer() {
-      if (!this.provider?.supportsOptimizer) return;
+      if (!this.extensionActive || !this.provider?.supportsOptimizer) return;
       const surface = this.getCurrentSurface();
       if (!surface.optimizerEligible || !this.config.enabled) {
         this.unbindOptimizer();
@@ -756,7 +786,7 @@ const HOST:&str=r####"(() => {
         console.warn('CPO: Optimizer disabled because required Rust engines are unavailable.');
         return;
       }
-      if(!this.config.enabled||!this.getCurrentSurface().optimizerEligible)return;
+      if(!this.extensionActive||!this.config.enabled||!this.getCurrentSurface().optimizerEligible)return;
       this.setupContainer();
       this.markConversationRoot();
       this.provider?.setTurnScanCacheEnabled?.(true);
@@ -875,7 +905,7 @@ const HOST:&str=r####"(() => {
       const engine=globalThis.CpoQueueEngine;
       // The browser supplies raw modifier facts and key text. Rust
       // classifies Enter, modifiers and IME before any interception.
-      if(!this.browserEngine?.exports||!this.provider||engine?.keyboardEvent?.(event)!==1)return;
+      if(!this.extensionActive||!this.browserEngine?.exports||!this.provider||engine?.keyboardEvent?.(event)!==1)return;
 
       const composerMatch = this.provider?.id === 'chatgpt' && typeof this.provider.getComposerMatchFromEventTarget === 'function'
         ? this.provider.getComposerMatchFromEventTarget(event.target, '#cpo-root')
@@ -1160,6 +1190,10 @@ const HOST:&str=r####"(() => {
         const maxAttempts = isTestEnv ? 1 : 120;
 
         const check = () => {
+          if (!this.extensionActive) {
+            resolve();
+            return;
+          }
           const messages = this.getMessageNodes();
 
           if (messages.length > 0 || attempts >= maxAttempts) {
@@ -1704,7 +1738,7 @@ const HOST:&str=r####"(() => {
     }
 
     refresh() {
-      if (!this.config.enabled) return;
+      if (!this.extensionActive || !this.config.enabled) return;
       if (!this.nativeCore || !this.browserEngine?.exports) {
         if(this.state.optimizerBound)this.unbindOptimizer();
         return;

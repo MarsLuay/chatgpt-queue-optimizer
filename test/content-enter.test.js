@@ -397,7 +397,7 @@ function createMockDOM() {
 }
 
 // Setup global environment and load utils & content
-async function setupTestEnv() {
+async function setupTestEnv(extensionEnabled) {
   process.env.NODE_ENV = 'test';
   const dom = createMockDOM();
   global.window = dom.window;
@@ -413,6 +413,7 @@ async function setupTestEnv() {
   global.requestAnimationFrame = (cb) => setTimeout(cb, 0);
 
   const sentMessages = [];
+  let onStorageChanged;
   let enqueueResponseHandler = (msg) => ({ ok: true });
 
   global.chrome = {
@@ -430,8 +431,12 @@ async function setupTestEnv() {
       onMessage: { addListener: () => {} }
     },
     storage: {
+      onChanged: { addListener: listener => { onStorageChanged = listener; } },
       sync: {
-        get: (defs, cb) => cb ? cb(defs) : Promise.resolve(defs),
+        get: (defs, cb) => {
+          const values = extensionEnabled === undefined ? defs : { ...defs, extensionEnabled };
+          return cb ? cb(values) : Promise.resolve(values);
+        },
         set: (items, cb) => cb ? cb() : Promise.resolve()
       }
     }
@@ -450,6 +455,7 @@ async function setupTestEnv() {
     dom,
     optimizer,
     sentMessages,
+    setExtensionEnabled: value => onStorageChanged({ extensionEnabled: { newValue: value } }, 'sync'),
     setEnqueueResponse: (fn) => { enqueueResponseHandler = fn; }
   };
 }
@@ -515,6 +521,39 @@ async function setupGeminiTestEnv() {
     setEnqueueResponse: (fn) => { enqueueResponseHandler = fn; }
   };
 }
+
+test('the master switch leaves native Enter alone when off and reactivates queuing in an open tab', async () => {
+  const { dom, optimizer, sentMessages, setExtensionEnabled } = await setupTestEnv(false);
+  const composer = dom.document.createElement('div');
+  composer.id = 'prompt-textarea';
+  composer.setAttribute('contenteditable', 'true');
+  composer.innerText = 'Follow-up';
+  dom.document.body.appendChild(composer);
+
+  const stopButton = dom.document.createElement('button');
+  stopButton.setAttribute('aria-label', 'Stop generating');
+  dom.document.body.appendChild(stopButton);
+  const pressEnter = () => {
+    const event = new dom.MockKeyboardEvent('keydown', { key: 'Enter' });
+    composer.dispatchEvent(event);
+    return event.defaultPrevented;
+  };
+
+  assert.equal(optimizer.extensionActive, false);
+  assert.equal(pressEnter(), false);
+  setExtensionEnabled(true);
+  await optimizer.browserEngineReady;
+  await optimizer.bootstrapReady;
+  assert.equal(pressEnter(), true);
+
+  const hiddenTurn = dom.document.createElement('article');
+  hiddenTurn.classList.add('cpo-hidden');
+  dom.document.body.appendChild(hiddenTurn);
+  setExtensionEnabled(false);
+  assert.equal(hiddenTurn.classList.contains('cpo-hidden'), false);
+  assert.equal(pressEnter(), false);
+  assert.equal(sentMessages.filter(message => message.action === 'enqueueMessage').length, 1);
+});
 
 test('Enter during active streaming queues message and blocks native steer', async () => {
   const { dom, optimizer, sentMessages } = await setupTestEnv();

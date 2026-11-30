@@ -19,6 +19,17 @@ function revokeClickGrant(tabId){
     else{nativeClickGrants.delete(tabId);grantControl(3,tabId);}
 }
 const restoreControl=(op,token=0)=>globalThis.CpoQueueEngine?.call('cpo_background_restore',[op,token])??0;
+async function extensionAllowed(surface=0,event=0) {
+    const engine=globalThis.CpoQueueEngine;
+    try {
+        return !!await engine?.load()&&engine.extensionAllowed(await engine.readExtensionPreference(),surface,event);
+    } catch {
+        return false;
+    }
+}
+function sleep(ms) {
+    return new Promise(resolve=>setTimeout(resolve,ms));
+}
 const QUEUE_DEBUG_LOG_KEY = 'queueDebugLogs';
 const QUEUE_DURABLE_STATE_KEY = 'queueDurableJobs';
 const MAX_QUEUE_DEBUG_LOG_ENTRIES = 300;
@@ -127,7 +138,7 @@ function configureIdleDiscardAlarm(minutes) {
 }
 
 async function discardInactiveChatGPTTabs() {
-    await globalThis.CpoQueueEngine?.load();
+    if(!await extensionAllowed())return 0;
     // Settings and queue-state read failures abort this sweep rather than risk work.
     const settings = await readSyncStorage({ inactiveTabMinutes: 0 });
     const minutes = Number(settings.inactiveTabMinutes || 0);
@@ -579,6 +590,10 @@ globalThis.CpoBrowserApi.listen(
             // Cancellation/status must remain possible during an engine outage.
             code=({stopSequence:6,stopAllSequences:7,getRunningJobs:8,getQueueDebugLogs:9,clearQueueDebugLogs:10})[request?.action]||0;
         }
+        if (ready && !await extensionAllowed(1,code)) {
+            sendResponse({ok:false,error:'The extension is turned off.'});
+            return true;
+        }
         if (code === 1) {
             const tabId=sender?.tab?.id;
             const grant=nativeClickGrants.get(tabId);
@@ -682,7 +697,7 @@ if (chrome.browserAction && chrome.browserAction.onClicked) {
 }
 
 chrome.commands.onCommand.addListener(async (command) => {
-    if (command !== 'toggle-optimizer') return;
+    if (command !== 'toggle-optimizer' || !await extensionAllowed()) return;
 
     try {
         const tab = await getActiveTab();
@@ -749,7 +764,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 
 if (chrome.alarms && chrome.alarms.onAlarm) {
     chrome.alarms.onAlarm.addListener(async (alarm) => {
-        if(!await globalThis.CpoQueueEngine?.load())return;
+        if(!await extensionAllowed())return;
         const route=globalThis.CpoQueueEngine?.alarmRoute(alarm?.name);
         if(!route)return;
         if (route.code===1) {
@@ -775,6 +790,14 @@ if (chrome.alarms && chrome.alarms.onAlarm) {
 
 if (chrome.storage?.onChanged) {
     chrome.storage.onChanged.addListener((changes, area) => {
+        const engine=globalThis.CpoQueueEngine;
+        if (area==='sync'&&changes[engine.extensionKey]) {
+            extensionAllowed().then(enabled=>{
+                if(!enabled)return;
+                resumeDurableQueues('extension-enabled').catch(error=>console.warn('Could not resume queues:',error));
+                recoverScheduledMessages('extension-enabled').catch(error=>console.warn('Could not resume schedules:',error));
+            });
+        }
         if (area === 'sync' && changes.inactiveTabMinutes) {
             configureIdleDiscardAlarm(changes.inactiveTabMinutes.newValue);
         }
@@ -805,7 +828,7 @@ function initializeQueueDiagnostics() {
 }
 
 async function resumeDurableQueues(source = 'manual') {
-    if(!await globalThis.CpoQueueEngine?.load())return 0;
+    if(!await extensionAllowed())return 0;
     if (jobs.size > 0) {
         updateQueueWakeAlarm(true);
 
@@ -1437,6 +1460,7 @@ async function processQueue(tabId) {
         let event=0;
         let validation=null;
         for(;;){
+            if(!await extensionAllowed())return;
             const effect=jobs.dispatchEffect(job,event);
             switch(effect){
                 case 0:return;
@@ -1518,6 +1542,7 @@ async function handleProcessWaiting(tabId, job) {
 }
 
 async function settleQueueWait(tabId,job,waitResult,totalMessages,queueSettings){
+    if(!waitResult.ok&&!await extensionAllowed())return {action:'return'};
     const flags=Number(jobs.processing(job,2)===1)|(Number(!!waitResult.ok)<<1)|(Number(isConversationCapacityFailure(waitResult))<<2)|(Number(!!waitResult.isDeliveryTimeout)<<3)|(Number(queueSettings.queueDeliveryTimeoutRefresh!==false)<<4);
     const outcome=requiredQueueDecision(globalThis.CpoQueueEngine?.call('cpo_worker_outcome',[flags]));
     if(outcome===0)return {action:'return'};
@@ -1588,6 +1613,7 @@ function handleProcessRecovered(tabId, job) {
 async function handleProcessRetryWait(tabId, job) {
     const slice=Math.max(5,Number(QUEUE_RETRY_POLICY.sleepSliceMs)||250);
     for(;;){
+        if(!await extensionAllowed())return {action:'return'};
         const delay=jobs.retryTick(job,Date.now(),slice);
         if(delay<0)return {action:'return'};
         if(delay===0)break;
@@ -1628,6 +1654,7 @@ async function handleProcessWaitForIdle(tabId, job) {
     }
 
     if (!idleResult.ok) {
+        if(!await extensionAllowed())return {action:'return'};
         logQueueEvent(tabId, 'error', 'Failed while waiting for the current ChatGPT response to finish.', {
             error: idleResult.error || 'ChatGPT response failed.',
             diagnostics: idleResult.details || {}
@@ -1670,6 +1697,7 @@ async function handleProcessSending(tabId, job) {
     }
 
     if (!sendResult.ok) {
+        if(!await extensionAllowed())return {action:'return'};
         if (isConversationCapacityFailure(sendResult)) {
             return await handleConversationCapacityRollover(tabId, job, sendResult);
         }
@@ -3318,6 +3346,7 @@ async function fireScheduledMessage(item) {
 }
 
 async function processDueScheduledMessages(source = 'manual', onlyId = null, now = Date.now()) {
+    if(!await extensionAllowed())return [];
     const items = await readScheduledMessages();
     const selectedItem = onlyId ? findScheduledItem(items,onlyId) : null;
 
@@ -3336,6 +3365,7 @@ async function processDueScheduledMessages(source = 'manual', onlyId = null, now
     const fired = [];
 
     for (const dueItem of dueItems) {
+        if(!await extensionAllowed())break;
         const claimed = await claimScheduledMessageForFire(dueItem.id, now);
         if (!claimed) {
             continue;
@@ -3361,6 +3391,7 @@ async function processDueScheduledMessages(source = 'manual', onlyId = null, now
 }
 
 async function recoverScheduledMessages(source='startup') {
+    if(!await extensionAllowed())return [];
     await withScheduledStorageLock(async()=>{
         const plan=scheduledTransaction(5,await readScheduledMessages());
         await commitScheduledPlan(plan);
@@ -3432,7 +3463,6 @@ if (typeof module !== 'undefined' && module.exports) {
         inspectTabCommandTurns,
         waitForSubmissionAck,
         isSubmissionConfirmed,
-        queueExecutionAction,
         refreshChatGPTTab,
         waitForTabToRecover,
         waitForTabResponse,

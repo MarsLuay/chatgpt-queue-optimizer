@@ -1,6 +1,21 @@
 //! Queue execution decisions and streaming legacy-compatible UTF-16 fingerprints.
 
 mod browser_api;
+
+// A missing or malformed preference uses the enabled-by-default policy.
+// While disabled, allow status and cancellation but reject new work.
+#[no_mangle]
+pub extern "C" fn cpo_extension_allowed(explicitly_disabled: u32, surface: u32, event: u32) -> u32 {
+    if explicitly_disabled == 0 {
+        return 1;
+    }
+    u32::from(match surface {
+        1 => matches!(event, 1 | 6..=10 | 13..=15),
+        2 => matches!(event, 1 | 2 | 8..=12 | 15),
+        _ => false,
+    })
+}
+
 mod queue_schema;
 mod background_controller;
 pub use background_controller::*;

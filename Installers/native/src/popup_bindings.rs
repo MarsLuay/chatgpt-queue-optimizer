@@ -75,6 +75,42 @@ document.addEventListener('DOMContentLoaded', async function () {
         for(const input of document.querySelectorAll('button,input,textarea,select'))input.disabled=true;
         return;
     }
+    const engine=globalThis.CpoQueueEngine;
+    const masterSwitch=document.getElementById('extension-enabled');
+    const tools=document.getElementById('extension-tools');
+    const switchStatus=document.getElementById('extension-switch-status');
+    let enabled=false;
+    function showExtensionPreference(value) {
+        enabled=engine.extensionAllowed(value);
+        masterSwitch.checked=enabled;
+        tools.inert=!enabled;
+        tools.hidden=!enabled;
+        switchStatus.hidden=enabled;
+        switchStatus.textContent=enabled?'':'Extension off. Queues and schedules are kept.';
+    }
+    try {
+        showExtensionPreference(await engine.readExtensionPreference());
+        masterSwitch.disabled=false;
+    } catch {
+        switchStatus.hidden=false;
+        switchStatus.textContent='Could not read extension setting. Reopen the popup to retry.';
+    }
+    chrome.storage.onChanged.addListener((changes,area)=>{
+        if(area==='sync'&&changes[engine.extensionKey])showExtensionPreference(changes[engine.extensionKey].newValue);
+    });
+    masterSwitch.addEventListener('change',async()=>{
+        masterSwitch.disabled=true;
+        try {
+            await globalThis.CpoBrowserApi.invoke('syncSet',{[engine.extensionKey]:masterSwitch.checked});
+            showExtensionPreference(await engine.readExtensionPreference());
+        } catch {
+            showExtensionPreference(enabled);
+            switchStatus.hidden=false;
+            switchStatus.textContent='Could not save extension setting. Try again.';
+        } finally {
+            masterSwitch.disabled=false;
+        }
+    });
     const facts=(...values)=>values.reduce((flags,value,index)=>flags|(Number(!!value)<<index),0);
     const epoch=channel=>requirePopupNative(ui.popupControl(0,channel));
     const current=(channel,token)=>ui.popupControl(1,channel,token)===1;

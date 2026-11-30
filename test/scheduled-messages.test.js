@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const storage = {};
 const tabs = new Map();
 const alarms = new Map();
+let extensionEnabled;
 
 function clone(value) {
     return value == null ? value : JSON.parse(JSON.stringify(value));
@@ -51,7 +52,9 @@ global.chrome = {
     commands: { onCommand: { addListener: () => {} } },
     storage: {
         sync: {
-            get: (defaults, callback) => callback?.(clone(defaults)),
+            get: (defaults, callback) => callback?.(clone(
+                extensionEnabled === undefined ? defaults : { ...defaults, extensionEnabled }
+            )),
             set: (_items, callback) => callback?.()
         },
         local: {
@@ -125,10 +128,25 @@ function pendingItem(id, dueTs = Date.now() - 100, overrides = {}) {
 }
 
 test.beforeEach(() => {
+    extensionEnabled = undefined;
     for (const key of Object.keys(storage)) delete storage[key];
     tabs.clear();
     alarms.clear();
     api.jobs.clear();
+});
+
+test('the master switch preserves due scheduled work until re-enabled', async () => {
+    extensionEnabled = false;
+    const pending = pendingItem('held');
+    storage.scheduledMessages = [pending];
+
+    assert.deepEqual(await api.processDueScheduledMessages(), []);
+    assert.deepEqual(storage.scheduledMessages, [pending]);
+
+    extensionEnabled = true;
+    await api.processDueScheduledMessages();
+    assert.equal(storage.scheduledMessages[0].status, 'failed');
+    assert.match(storage.scheduledMessages[0].failureReason, /no longer exists|no longer a supported provider/);
 });
 
 test('scheduled messages persist absolute due time and create one alarm', async () => {
