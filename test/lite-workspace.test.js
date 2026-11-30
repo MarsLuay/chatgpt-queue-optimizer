@@ -11,9 +11,23 @@ test('Lite imports and queues only within the selected Firefox container', async
     engine.install(instance.exports);
     const elements = new Map();
     const node = () => ({
-        value: '', textContent: '', disabled: false, children: [],
+        value: '', textContent: '', disabled: false, children: [], attributes: new Map(),
         replaceChildren(...children) { this.children = children; this.value = children[0]?.value || ''; },
-        append(...children) { this.children.push(...children); }
+        append(...children) { this.children.push(...children); },
+        appendChild(child) { this.children.push(child); child.parentNode = this; return child; },
+        setAttribute(name, value) { this.attributes.set(name, String(value)); },
+        getAttribute(name) { return this.attributes.get(name) ?? null; },
+        querySelectorAll(selector) {
+            const found = [];
+            const visit = parent => {
+                for (const child of parent.children || []) {
+                    if (selector === '[data-reset-at]' && child.attributes?.has('data-reset-at')) found.push(child);
+                    visit(child);
+                }
+            };
+            visit(this);
+            return found;
+        }
     });
     const document = {
         getElementById(id) {
@@ -55,8 +69,16 @@ test('Lite imports and queues only within the selected Firefox container', async
     // The generated host injects only the sidebar collector into an open tab.
     const browserApi = {
         invoke,
-        inject: async ({target}) => {
+        inject: async ({target,func}) => {
             assert.equal(target.tabId, tab.id);
+            if (func?.name === 'readChatGPTUsageInPage') {
+                return [{ result: {
+                    ok:true,
+                    planType:'plus',
+                    primary:{usedPercent:40,resetAt:Date.now()+5*60*60*1000,windowSeconds:5*60*60},
+                    secondary:{usedPercent:15,resetAt:Date.now()+6*24*60*60*1000,windowSeconds:7*24*60*60}
+                }}];
+            }
             return [{ result:[{url:'https://chatgpt.com/c/older-chat',title:'Older chat'}] }];
         }
     };
@@ -66,6 +88,7 @@ test('Lite imports and queues only within the selected Firefox container', async
         vm.runInNewContext(fs.readFileSync(path.join(root, 'lite.js'), 'utf8'), {
             document, URL, URLSearchParams, window:{location:{search:'?account=firefox-container-2&conversation=%2Fc%2Fshared-id'}}, setTimeout, CpoQueueEngine:engine, CpoBrowserApi:browserApi,
             Option: function Option(text, value) { this.text = text; this.value = value; },
+            setInterval: () => 1, clearInterval: () => {},
             chrome: { runtime:{getManifest:()=>({manifest_version:2})}, storage:{onChanged:{addListener(){}}} }
         });
         await new Promise(setImmediate);
@@ -74,6 +97,11 @@ test('Lite imports and queues only within the selected Firefox container', async
         assert.equal(account.children.find(option => option.value === accountB).text, 'Second');
         assert.equal(account.value, accountB);
         assert.equal(el('conversation').value, url);
+        assert.equal(el('usage-windows').children.length, 2);
+        assert.equal(el('usage-windows').children[0].children[0].textContent, '5-hour window');
+        assert.match(el('usage-windows').children[0].children[2].textContent, /40.0% used/);
+        assert.equal(el('usage-windows').children[1].children[0].textContent, 'Weekly window');
+        assert.match(el('usage-status').textContent, /Plan: plus/);
         await el('home').onclick();
         assert.equal(opened[0].cookieStoreId, accountB);
         assert.equal(new URL(opened[0].url).searchParams.get('cpo-full-site'), '1');

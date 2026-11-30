@@ -310,10 +310,12 @@ const HOST: &str = r####"(() => {
                 return;
             }
             info.textContent = 'Reading usage from ' + (tab.title || 'ChatGPT') + '…';
-            const injected = await globalThis.CpoBrowserApi.inject({
+            const injection = {
                 target: { tabId: tab.id },
                 func: readChatGPTUsageInPage
-            });
+            };
+            if (!firefox) injection.world = 'MAIN';
+            const injected = await globalThis.CpoBrowserApi.inject(injection);
             if (account.value !== store) return;
             const first = Array.isArray(injected) ? injected[0] : injected;
             const result = first && typeof first === 'object' &&
