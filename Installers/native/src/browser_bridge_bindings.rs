@@ -652,16 +652,21 @@ const HOST:&str=r####"(() => {
                 }
                 case 174:{
                     const node=ctx.node;
+                    const cached=ctx.adapter.turnObservationFacts?.(node);
+                    if(cached!==undefined)return cached;
                     const streaming=!!node.querySelector?.('[data-message-streaming="true"], [data-is-streaming="true"], .result-streaming');
                     // These nested synchronous observations use their own
                     // call-local contexts. Restore the outer scan even on error.
                     const outer=this.context;
                     this.context=null;
+                    let facts;
                     try{
                         const error=hasAssistantErrorStop(node,this);
                         const incomplete=hasIncompleteToolTurn(node,this);
-                        return (Number(streaming)<<1)|(Number(error)<<2)|(Number(incomplete)<<3);
+                        facts=(Number(streaming)<<1)|(Number(error)<<2)|(Number(incomplete)<<3);
                     }finally{this.context=outer;}
+                    ctx.adapter.cacheTurnObservationFacts?.(node,facts);
+                    return facts;
                 }
                 case 175:{
                     ctx.rows.push([b,ctx.node?.getAttribute?.('data-message-id')||'',ctx.node?.getAttribute?.('data-testid')||'',ctx.metadata.fingerprint,c,ctx.metadata.errorSignal]);
@@ -1388,6 +1393,8 @@ const HOST:&str=r####"(() => {
             this._turnScanCacheEnabled = false;
             this._turnCacheScope=nextTurnCacheScope++;
             this._turnCacheTokens=new WeakMap();
+            this._turnObservationCache=new WeakMap();
+            this._browserObservationState=null;
             this._turnListCache = null;
             this._turnListCacheTimer = null;
             this._nativeMessageDiscovery = null;
@@ -1400,6 +1407,7 @@ const HOST:&str=r####"(() => {
 
         setNativeLifecycle(engine) {
             if(this._nativeLifecycle!==engine){
+                this.disconnectBrowserObservationObserver();
                 this.clearTurnListCache();
                 this.clearNativeTurnMetadata();
             }
@@ -1409,8 +1417,10 @@ const HOST:&str=r####"(() => {
         clearNativeTurnMetadata(){
             if(this._turnCacheScope)globalThis.CpoQueueEngine?.invalidateProviderTurn(this._turnCacheScope);
             this._turnCacheTokens=new WeakMap();
+            this._turnObservationCache=new WeakMap();
         }
         invalidateNativeTurn(node){
+            this._turnObservationCache?.delete(node);
             const token=this._turnCacheTokens.get(node);
             if(token){
                 globalThis.CpoQueueEngine?.invalidateProviderTurn(this._turnCacheScope,token);
@@ -1432,8 +1442,94 @@ const HOST:&str=r####"(() => {
         }
         setTurnScanCacheEnabled(enabled) {
             this._turnScanCacheEnabled = enabled === true;
+            if(!this._turnScanCacheEnabled)this.disconnectBrowserObservationObserver();
             this.clearNativeTurnMetadata();
             this.clearTurnListCache();
+        }
+
+        turnObservationFacts(node) {
+            return this._turnScanCacheEnabled ? this._turnObservationCache.get(node) : undefined;
+        }
+
+        cacheTurnObservationFacts(node, facts) {
+            if(this._turnScanCacheEnabled&&node&&Number.isInteger(facts))this._turnObservationCache.set(node,facts);
+        }
+
+        disconnectBrowserObservationObserver() {
+            const state=this._browserObservationState;
+            try{state?.observer?.disconnect();}catch{}
+            this._browserObservationState=null;
+        }
+
+        isObservationRelevantMutation(record) {
+            const target=record?.target?.nodeType===3?record.target.parentElement:record?.target;
+            if(!target)return false;
+            const excluded='#cpo-root,.cpo-pending-queue-message,.cpo-more-banner';
+            const turnSelector=(this.compatibilitySignals.turnContext||[]).join(',');
+            const selector=[turnSelector,'button,[role="status"],[role="alert"],[aria-live],[data-testid*="stop"],[data-testid*="retry"],[data-testid*="streaming"],[data-message-streaming="true"],[data-is-streaming="true"],.result-streaming'].filter(Boolean).join(',');
+            const isExcluded=node=>{
+                try{return !!(node?.matches?.(excluded)||node?.closest?.(excluded));}catch{return false;}
+            };
+            const inObservationScope=(value,descendants=false)=>{
+                const node=value?.nodeType===3?value.parentElement:value;
+                if(!node||isExcluded(node))return false;
+                try{
+                    if(node.matches?.(selector)||node.closest?.(selector))return true;
+                    return descendants&&!!node.querySelector?.(selector);
+                }catch{return false;}
+            };
+            if(inObservationScope(target))return true;
+            if(record.type==='childList'){
+                for(const node of [...(record.addedNodes||[]),...(record.removedNodes||[])]){
+                    if(inObservationScope(node,true))return true;
+                }
+            }
+            if(record.type==='attributes'&&['data-testid','data-message-author-role','data-message-id'].includes(record.attributeName)){
+                return !isExcluded(target);
+            }
+            return false;
+        }
+
+        invalidateBrowserObservation(doc, mutations) {
+            const state=this._browserObservationState;
+            if(!state||state.doc!==doc)return false;
+            const relevant=Array.from(mutations||[]).filter(record=>this.isObservationRelevantMutation(record));
+            if(!relevant.length)return false;
+            state.revision=state.revision>=Number.MAX_SAFE_INTEGER?1:state.revision+1;
+            state.dirty=true;
+            state.snapshot=null;
+            this.invalidateTurnScanCache(relevant);
+            return true;
+        }
+
+        ensureBrowserObservationObserver(doc) {
+            if(!doc)return null;
+            const root=doc.documentElement||doc.body||doc;
+            const current=this._browserObservationState;
+            if(current?.doc===doc&&current.root===root&&current.observer)return current;
+            if(current)this.disconnectBrowserObservationObserver();
+            const Observer=doc.defaultView?.MutationObserver||globalThis.MutationObserver;
+            if(typeof Observer!=='function'||!root){
+                if(this._turnScanCacheEnabled)this.setTurnScanCacheEnabled(false);
+                return null;
+            }
+            if(!this._turnScanCacheEnabled)this.setTurnScanCacheEnabled(true);
+            const state={doc,root,observer:null,revision:0,dirty:true,snapshot:null,bindingKey:''};
+            const observer=new Observer(records=>this.invalidateBrowserObservation(doc,records));
+            state.observer=observer;
+            this._browserObservationState=state;
+            try{
+                observer.observe(root,{subtree:true,childList:true,characterData:true,attributes:true,attributeFilter:[
+                    'class','data-testid','data-message-author-role','data-message-id','data-message-streaming',
+                    'data-is-streaming','aria-label','aria-live','aria-hidden','role','hidden','disabled','data-state','data-status'
+                ]});
+            }catch{
+                try{observer.disconnect();}catch{}
+                this._browserObservationState=null;
+                this.setTurnScanCacheEnabled(false);
+                return null;
+            }
+            return state;
         }
 
         invalidateTurnScanCache(mutations) {
@@ -1554,12 +1650,25 @@ const HOST:&str=r####"(() => {
 
         getBrowserObservationSnapshot(doc = (typeof document !== 'undefined' ? document : null), binding = {}) {
             if(!doc)return null;
+            const state=this.ensureBrowserObservationObserver(doc);
+            if(state){
+                const pending=state.observer.takeRecords?.()||[];
+                if(pending.length)this.invalidateBrowserObservation(doc,pending);
+            }
+            const location=doc.defaultView?.location||(typeof globalThis.location!=='undefined'?globalThis.location:'');
+            const identity=this.getConversationIdentity(location);
+            const url=doc.defaultView?.location?.href||(typeof globalThis.location!=='undefined'?globalThis.location.href:'');
+            const bindingKey=JSON.stringify([
+                binding.userTurnId||'',binding.assistantTurnId||'',binding.conversationId||'',
+                binding.commandFingerprint||'',identity?.key||'',url,doc.title||''
+            ]);
+            if(state&&!state.dirty&&state.snapshot&&state.bindingKey===bindingKey)return state.snapshot;
+
             const turns=this.getConversationTurns(doc);
             const observed=this._nativeLifecycle?.providerObserveGeneration(this,doc,turns);
             if(!observed)return null;
             const rows=this._nativeLifecycle?.providerScanTurns(this,turns,'','',false);
             if(!rows)return null;
-            const identity=this.getConversationIdentity(doc.defaultView?.location||(typeof location!=='undefined'?location:''));
             const snapshot=globalThis.CpoQueueEngine?.responseObservation(3,[
                 1,1,observed.flags,observed.statusRaw,observed.alerts,
                 observed.signals.stopButton||'',observed.signals.streaming||'',observed.signals.status||'',
@@ -1567,11 +1676,17 @@ const HOST:&str=r####"(() => {
                 Number(!!observed.signals.assistantErrorStop),
                 binding.userTurnId||'',binding.assistantTurnId||'',binding.conversationId||'',
                 identity?.conversationId||'',binding.commandFingerprint||'',0,rows.length,...rows.flat()
-            ]));
+            ]);
             if(!snapshot)return null;
-            const url=doc.defaultView?.location?.href||(typeof location!=='undefined'?location.href:'');
-            return {...snapshot,capturedAt:Date.now(),conversationId:identity?.conversationId||null,
-                conversationKey:identity?.key||'',generation:{...snapshot.generation,url,title:doc.title||''}};
+            const result={...snapshot,capturedAt:Date.now(),revision:state?.revision||0,
+                conversationId:identity?.conversationId||null,conversationKey:identity?.key||'',
+                generation:{...snapshot.generation,url,title:doc.title||''}};
+            if(state){
+                state.snapshot=result;
+                state.bindingKey=bindingKey;
+                state.dirty=false;
+            }
+            return result;
         }
 
         getCommandResponseState(doc = (typeof document !== 'undefined' ? document : null), binding = {}, generationState = null) {

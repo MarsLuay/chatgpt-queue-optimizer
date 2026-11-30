@@ -1021,7 +1021,9 @@ pub extern "C" fn cpo_provider_exact_text()->u32{provider_text::host_equal() as 
 pub extern "C" fn cpo_provider_scan_turns(count:u32,cache:u32,exact:u32)->u32{
     for index in 0..count{
         let role=cpo_dom_role(h(170,index,0,0));
-        let cacheable=(cache!=0&&index<count.saturating_sub(2)) as u32;
+        // The browser mutation observer invalidates changed turn tokens, so
+        // even the newest assistant turn can safely retain metadata between updates.
+        let cacheable=(cache!=0) as u32;
         let facts=h(171,role,cacheable,0);
         let matched=exact!=0&&facts&2!=0&&role!=2&&provider_text::host_equal();
         let assistant=if role==2{h(174,0,0,0)&14}else{0};

@@ -1330,6 +1330,107 @@ test('ChatGPT adapter builds a compact native browser observation snapshot', () 
     assert.equal(JSON.stringify(snapshot).includes('Private assistant response body'), false);
 });
 
+test('browser observations reuse clean snapshots and invalidate only the changed turn', () => {
+    const adapter = nativeFixture.attach(new ChatGPTAdapter());
+    const user = new MockTestElement('article', {
+        'data-testid': 'conversation-turn-1',
+        'data-message-id': 'user-incremental',
+        'data-message-author-role': 'user'
+    }, 'The original user prompt');
+    const assistant = new MockTestElement('article', {
+        'data-testid': 'conversation-turn-2',
+        'data-message-id': 'assistant-incremental',
+        'data-message-author-role': 'assistant'
+    }, 'The current assistant response');
+    const status = new MockTestElement('div', { role: 'status' }, 'Working');
+    const { doc } = createTestDoc({ turns: [user, assistant], extraNodes: [status] });
+
+    let userReads = 0;
+    let assistantReads = 0;
+    Object.defineProperty(user, 'innerText', { get() { userReads++; return 'The original user prompt'; } });
+    Object.defineProperty(assistant, 'innerText', { get() { assistantReads++; return 'The current assistant response'; } });
+
+    class TestMutationObserver {
+        static instances = [];
+        constructor(callback) { this.callback = callback; this.pending = []; TestMutationObserver.instances.push(this); }
+        observe(target, options) { this.target = target; this.options = options; }
+        takeRecords() { const records = this.pending; this.pending = []; return records; }
+        disconnect() { this.disconnected = true; }
+        emit(records) { this.callback(records, this); }
+    }
+    doc.defaultView = {
+        location: { href: 'https://chatgpt.com/c/incremental-observation' },
+        MutationObserver: TestMutationObserver
+    };
+    doc.title = 'Incremental observation';
+
+    const lifecycle = adapter._nativeLifecycle;
+    const originalObserve = lifecycle.providerObserveGeneration.bind(lifecycle);
+    const originalScan = lifecycle.providerScanTurns.bind(lifecycle);
+    let generationScans = 0;
+    let turnScans = 0;
+    lifecycle.providerObserveGeneration = (...args) => { generationScans++; return originalObserve(...args); };
+    lifecycle.providerScanTurns = (...args) => { turnScans++; return originalScan(...args); };
+
+    const binding = { userTurnId: 'user-incremental', commandFingerprint: '' };
+    const first = adapter.getBrowserObservationSnapshot(doc, binding);
+    const second = adapter.getBrowserObservationSnapshot(doc, binding);
+    assert.equal(first, second, 'an unchanged document returns the same immutable snapshot');
+    assert.equal(first.revision, 0);
+    assert.equal(generationScans, 1);
+    assert.equal(turnScans, 1);
+    assert.equal(userReads, 1);
+    assert.equal(assistantReads, 1);
+
+    const observer = TestMutationObserver.instances[0];
+    assert.ok(observer);
+    assert.equal(observer.options.subtree, true);
+    assert.equal(observer.options.characterData, true);
+    observer.emit([{ type: 'characterData', target: assistant, addedNodes: [], removedNodes: [] }]);
+
+    const third = adapter.getBrowserObservationSnapshot(doc, binding);
+    assert.notEqual(third, first);
+    assert.equal(third.revision, 1);
+    assert.equal(generationScans, 2);
+    assert.equal(turnScans, 2);
+    assert.equal(userReads, 1, 'unchanged user-turn metadata remains cached');
+    assert.equal(assistantReads, 2, 'only the mutated assistant turn is re-read');
+
+    observer.pending.push({ type: 'characterData', target: status, addedNodes: [], removedNodes: [] });
+    const fourth = adapter.getBrowserObservationSnapshot(doc, binding);
+    assert.notEqual(fourth, third, 'takeRecords closes the observer callback timing gap');
+    assert.equal(fourth.revision, 2);
+    assert.equal(generationScans, 3);
+    assert.equal(turnScans, 3);
+    assert.equal(userReads, 1);
+    assert.equal(assistantReads, 2, 'status-only changes do not invalidate turn metadata');
+
+    const overlay = new MockTestElement('div', { id: 'cpo-root' });
+    observer.emit([{ type: 'childList', target: doc, addedNodes: [overlay], removedNodes: [] }]);
+    assert.equal(adapter.getBrowserObservationSnapshot(doc, binding), fourth,
+        'extension-owned overlay changes do not invalidate browser observations');
+    assert.equal(generationScans, 3);
+
+    const nextUser = new MockTestElement('article', {
+        'data-testid': 'conversation-turn-3',
+        'data-message-id': 'user-next',
+        'data-message-author-role': 'user'
+    }, 'A later user turn');
+    doc.appendChild(nextUser);
+    observer.emit([{ type: 'childList', target: doc, addedNodes: [nextUser], removedNodes: [] }]);
+    const fifth = adapter.getBrowserObservationSnapshot(doc, binding);
+    assert.notEqual(fifth, fourth);
+    assert.equal(fifth.revision, 3);
+    assert.equal(fifth.turns.latestUserTurnId, 'user-next');
+    assert.equal(generationScans, 4);
+    assert.equal(turnScans, 4);
+    assert.equal(userReads, 2, 'a structural conversation change resets the bounded turn cache');
+    assert.equal(assistantReads, 3);
+
+    adapter.setTurnScanCacheEnabled(false);
+    assert.equal(observer.disconnected, true);
+});
+
 test('ChatGPTAdapter detects and clicks retry / regenerate button', () => {
     const chatgpt = getProvider('chatgpt');
     const { MockElement, doc } = createTestDoc();
