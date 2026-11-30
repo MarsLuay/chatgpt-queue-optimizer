@@ -1438,7 +1438,7 @@ test('browser observations reuse clean snapshots and invalidate only the changed
 });
 
 test('ChatGPTAdapter detects and clicks retry / regenerate button', () => {
-    const chatgpt = getProvider('chatgpt');
+    const chatgpt = nativeFixture.attach(getProvider('chatgpt'));
     const { MockElement, doc } = createTestDoc();
 
     // 1. Button with "Regenerate"
