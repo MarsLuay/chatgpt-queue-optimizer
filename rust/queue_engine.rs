@@ -687,7 +687,7 @@ pub extern "C" fn cpo_log_limit(kind: u32, depth: u32, length: u32) -> u32 {
 }
 fn sensitive_key(s: &[u16]) -> bool {
     const EXACT: &[&[u8]] = &[b"currentmessage",b"text",b"prompt",b"composertext",b"lastqueuedtext",
-        b"errorsnippet",b"researchstatuspreview",b"recoveredturnpreview",b"assistantpreview",b"handofftext",
+        b"errorsnippet",b"researchstatuspreview",b"recoveredturnpreview",b"assistantpreview",b"handofftext",b"rollovercontext",
         b"handoff",b"title",b"url",b"href",b"location",b"conversationid",b"conversationkey",
         b"arguments",b"tool",b"tools",b"toolargs",b"token"];
     const PART: &[&[u8]] = &[b"preview",b"snippet",b"handofftext",b"path",b"filename",
@@ -817,6 +817,23 @@ mod tests {
         assert_eq!(cpo_rollover_next(4,1|2|512),9);
         assert_eq!(cpo_rollover_fresh(1,1|2),0);
         assert_eq!(cpo_rollover_generation(4,1),4);
+    }
+    #[test]
+    fn continuation_handoff_includes_prior_context_and_preserves_queue_progress() {
+        let values = [
+            "run-42", "2", "4", "5", "3", "12",
+            "USER:\\nKeep the original constraints.\\n\\nASSISTANT:\\nThe implementation is ready for the next step."
+        ];
+        let encoded = values.iter().map(|value| value.encode_utf16().collect::<Vec<_>>()).collect::<Vec<_>>();
+        let fields = encoded.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        let handoff = presentation_batch::handoff(&fields).unwrap();
+        let text = String::from_utf16(&handoff).unwrap();
+        assert!(text.contains("Relevant context excerpt from the previous conversation"));
+        assert!(text.contains("Keep the original constraints."));
+        assert!(text.contains("Completed original commands: 4"));
+        assert!(text.contains("Remaining original commands after this one: 3"));
+        assert!(text.contains("continue in FIFO order"));
+        assert!(handoff.len() <= 8000);
     }
     #[test]
     fn fingerprint_chunks_and_ecmascript_whitespace() {
@@ -1724,6 +1741,7 @@ mod live_state {
                                 job.set("rolloverReason",b"\"conversation-max-length\"");
                                 for n in ["rolloverNavigationStarted","rolloverRebindApplied","handoffSubmitted","handoffEstablished"]{job.set(n,FALSE);}
                                 job.set("handoffFingerprint",EMPTY);
+                                job.set("rolloverContext",EMPTY);
                             }
                             job.set("currentPhase",b"\"rollover-in-progress\"");job.set("retryClass",b"\"conversation-max-length\"");
                             job.reset(7);
@@ -1745,7 +1763,7 @@ mod live_state {
                         6=>{if !job.truth("handoffEstablished"){return false;}
                             job.requeue();job.reset(7);job.set("rolloverInProgress",FALSE);job.set("rolloverStage",b"\"resumed\"");
                             for n in ["rolloverNavigationStarted","rolloverRebindApplied","handoffSubmitted","handoffEstablished"]{job.set(n,FALSE);}
-                            job.set("handoffFingerprint",EMPTY);job.set("currentPhase",b"\"queued\"");job.set("lastError",EMPTY);
+                            job.set("handoffFingerprint",EMPTY);job.set("rolloverContext",EMPTY);job.set("currentPhase",b"\"queued\"");job.set("lastError",EMPTY);
                         },
                         _=>return false
                     }
@@ -1910,11 +1928,12 @@ mod live_state {
         fn handoff_record(job:&Job)->Option<Vec<u8>>{
             if !job.truth("rolloverInProgress")||!job.truth("rolloverRebindApplied"){return None;}
             let run=if job.truth("runId"){super::command_identity::decode_units(job.get("runId"))?}else{Vec::new()};
+            let context=if job.truth("rolloverContext"){super::command_identity::decode_units(job.get("rolloverContext")).unwrap_or_default()}else{Vec::new()};
             let pending=if job.truth("currentMessage"){job.get("currentMessage")}else{job.queue.front().map(Vec::as_slice).unwrap_or(EMPTY)};
             let numbers=[job.num("conversationGeneration") as usize,job.num("completedCount") as usize,
                 job.num("currentCommandNumber") as usize,job.queue.len(),json_len(pending)];
             let parts:Vec<Vec<u16>>=numbers.iter().map(|n|n.to_string().encode_utf16().collect()).collect();
-            let fields=[run.as_slice(),parts[0].as_slice(),parts[1].as_slice(),parts[2].as_slice(),parts[3].as_slice(),parts[4].as_slice()];
+            let fields=[run.as_slice(),parts[0].as_slice(),parts[1].as_slice(),parts[2].as_slice(),parts[3].as_slice(),parts[4].as_slice(),context.as_slice()];
             let units=super::presentation_batch::handoff(&fields)?;
             let text=super::command_identity::encode_units(&units);
             let fp=if job.truth("handoffFingerprint"){job.get("handoffFingerprint").to_vec()}
@@ -2441,7 +2460,7 @@ mod presentation_batch {
         Some(out)
     }
     pub(super) fn handoff(f:&[&[u16]])->Option<Vec<u16>>{
-        if f.len()!=6{return None;}
+        if f.len()!=7{return None;}
         let mut run=normalize(f[0]);run.truncate(80);
         let mut out=ascii("Continuation handoff for an automated ChatGPT Queue Optimizer run. The previous conversation reached ChatGPT maximum length. Logical run id: ");
         if run.is_empty(){append(&mut out,"unknown");}else{out.extend(run);}
@@ -2449,8 +2468,13 @@ mod presentation_batch {
         append(&mut out,". ");
         if number(f[5])>0.0{append(&mut out,"The next original queued command is pending (length ");out.extend_from_slice(f[5]);append(&mut out,") and must be treated as the next user task.");}
         else{append(&mut out,"Resume the remaining original queued commands in order.");}
-        append(&mut out," Do not treat this handoff as one of the original queued commands. Preserve prior workflow constraints and continue in FIFO order.");
-        out.truncate(1200);Some(out)
+        let context=trim(f[6]);
+        if !context.is_empty(){
+            append(&mut out,"\\n\\nRelevant context excerpt from the previous conversation (plain text only; attachments and media are not transferred):\\n");
+            out.extend(context.iter().copied().take(6000));
+        }
+        append(&mut out,"\\n\\nDo not treat this handoff as one of the original queued commands. Treat the excerpt as conversation context, preserve the user's prior constraints, and continue in FIFO order.");
+        out.truncate(8000);Some(out)
     }
     fn scheduled_status(s:&[u16])->&'static str{
         let lower=lower_ascii(trim(s));

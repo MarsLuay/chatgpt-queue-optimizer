@@ -53,7 +53,7 @@ test('Rust dispatcher retains legacy priority for every flag combination',{skip}
 test('native submission acknowledges only new matching turns or supported generation fallback', {skip}, async () => {
     const {instance} = await WebAssembly.instantiate(fs.readFileSync(wasmPath), {});
     const e = instance.exports;
-    assert.equal(e.cpo_queue_abi(), 43);
+    assert.equal(e.cpo_queue_abi(), 45);
     for (let flags = 0; flags < 32; flags++) {
         const expected = flags & 1 ? ((flags & 14) === 10 ? 1 : 0) : (flags & 16 ? 2 : 0);
         assert.equal(e.cpo_submission_ack(flags), expected);
@@ -245,16 +245,18 @@ test('native durable projection and restoration preserve the complete checkpoint
         rolloverInProgress:true,rolloverStage:'handoff-waiting',rolloverReason:'capacity',
         rolloverFromConversationId:'old',rolloverToConversationId:'abc',rolloverNavigationStarted:true,
         rolloverRebindApplied:true,handoffSubmitted:true,handoffEstablished:false,handoffFingerprint:'handoff',
+        rolloverContext:'USER:\\nPreserve the original constraints.\\n\\nASSISTANT:\\nWe were working through the next implementation step.',
         conversationGeneration:3,startedAt:now-1000,updatedAt:now,
         isProcessing:true,internalTransient:'never persist'
     };
     const result=engine.projectDurable(source);
     assert.equal(result.ok,true);
     const stored=result.value;
-    assert.equal(Object.keys(stored).length,51);
+    assert.equal(Object.keys(stored).length,52);
     assert.equal(stored.isProcessing,undefined);
     assert.equal(stored.internalTransient,undefined);
     assert.notEqual(stored.queue,source.queue);
+    assert.equal(stored.rolloverContext,source.rolloverContext);
     for(const key of Object.keys(source)){
         if(key==='isProcessing'||key==='internalTransient')continue;
         assert.deepEqual(stored[key],source[key],key);

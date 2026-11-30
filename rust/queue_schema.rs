@@ -1,5 +1,5 @@
 //! Canonical queue ABI and durable field descriptors.
-pub const ABI:u32=44;
+pub const ABI:u32=45;
 pub struct DurableField { pub name: &'static str, pub project: u32, pub restore: u32 }
 pub const DURABLE_FIELDS: &[DurableField] = &[
     DurableField { name: "tabId", project: 18, restore: 18 },
@@ -50,6 +50,7 @@ pub const DURABLE_FIELDS: &[DurableField] = &[
     DurableField { name: "handoffSubmitted", project: 3, restore: 3 },
     DurableField { name: "handoffEstablished", project: 3, restore: 3 },
     DurableField { name: "handoffFingerprint", project: 1, restore: 1 },
+    DurableField { name: "rolloverContext", project: 1, restore: 1 },
     DurableField { name: "conversationGeneration", project: 5, restore: 5 },
     DurableField { name: "startedAt", project: 16, restore: 16 },
     DurableField { name: "updatedAt", project: 16, restore: 16 },

@@ -336,6 +336,7 @@ function emptyRolloverFields() {
         handoffSubmitted: false,
         handoffEstablished: false,
         handoffFingerprint: '',
+        rolloverContext: '',
         conversationGeneration: 0
     };
 }
@@ -352,6 +353,7 @@ function copyRolloverFields(source = {}) {
         handoffSubmitted: source.handoffSubmitted === true,
         handoffEstablished: source.handoffEstablished === true,
         handoffFingerprint: String(source.handoffFingerprint || ''),
+        rolloverContext: String(source.rolloverContext || ''),
         conversationGeneration: Number(source.conversationGeneration || 0)
     };
 }
@@ -412,6 +414,59 @@ async function confirmFreshConversationIdentity(tabId, job, adapter, fromConvers
     return { ok: false, interrupted: false, identity: await resolveTabConversationIdentity(tabId) };
 }
 
+function captureRolloverContextInPage() {
+    const nodes = Array.from(document.querySelectorAll(
+        '[data-message-author-role="user"], [data-message-author-role="assistant"]'
+    ));
+    if (!nodes.length) return '';
+    const firstUsers = nodes.filter(node => node.getAttribute('data-message-author-role') === 'user').slice(0, 3);
+    const selected = new Set([...firstUsers, ...nodes.slice(-7)]);
+    const turns = nodes.filter(node => selected.has(node));
+    const entries = [];
+    let used = 0;
+    for (const node of turns) {
+        const role = node.getAttribute('data-message-author-role');
+        if (role !== 'user' && role !== 'assistant') continue;
+        let value = String(node.innerText || node.textContent || '').replace(/\u200b/g, '').trim();
+        if (!value) continue;
+        if (value.length > 1400) value = value.slice(0, 700) + '\n[...middle omitted...]\n' + value.slice(-700);
+        const entry = role.toUpperCase() + ':\n' + value;
+        const prefix = entries.length ? '\n\n' : '';
+        const remaining = 7000 - used;
+        if (remaining <= prefix.length) break;
+        const bounded = (prefix + entry).slice(0, remaining);
+        entries.push(bounded);
+        used += bounded.length;
+        if (used >= 7000) break;
+    }
+    return entries.join('');
+}
+
+async function captureRolloverContext(tabId, job) {
+    try {
+        const tab = await getTab(tabId);
+        if (!tab || tab.incognito) return '';
+        const url = new URL(tab.url || '');
+        if (url.protocol !== 'https:' || !['chatgpt.com', 'chat.openai.com'].includes(url.hostname)) return '';
+        const identity = await resolveTabConversationIdentity(tabId);
+        if (!identity || identity.provider !== 'chatgpt') return '';
+        if (job.conversationId && identity.conversationId !== job.conversationId) return '';
+        if (!job.conversationId && identity.type !== 'new') return '';
+        const result = await globalThis.CpoBrowserApi.inject({
+            target: { tabId },
+            func: captureRolloverContextInPage
+        });
+        const current = await getTab(tabId);
+        if (current?.url !== tab.url || jobs.get(tabId) !== job) return '';
+        const first = Array.isArray(result) ? result[0] : result;
+        const value = first && typeof first === 'object' &&
+            Object.prototype.hasOwnProperty.call(first, 'result') ? first.result : first;
+        return typeof value === 'string' ? value.slice(0, 7000) : '';
+    } catch {
+        return '';
+    }
+}
+
 async function handleConversationCapacityRollover(tabId, job, waitResult = {}) {
     await globalThis.CpoQueueEngine?.load();
     if (!job || jobs.get(tabId) !== job || job.isStopped || job.isPaused || !job.isRunning) {
@@ -440,6 +495,11 @@ async function handleConversationCapacityRollover(tabId, job, waitResult = {}) {
     }
 
     jobs.transaction(job,12,0);
+    if (initialAction === 2) {
+        const rolloverContext = await captureRolloverContext(tabId, job);
+        if (!owned()) return { action: 'return' };
+        if (rolloverContext) jobs.transaction(job,0,0,{rolloverContext});
+    }
     if (initialAction === 2) {
         await updateRunningJobsStorage({ force: true });
         logQueueEvent(tabId, 'warn', 'Conversation capacity reached; starting automatic rollover.', {
