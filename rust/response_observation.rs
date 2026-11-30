@@ -106,7 +106,8 @@ fn snapshot(f:&[&[u16]])->Option<Vec<Vec<u16>>>{
     let error_choice=if capacity{
         if !f[9].is_empty(){1}else if !f[7].is_empty(){2}else{3}
     }else if eq(f[11],"1"){4}
-    else if !f[9].is_empty(){1}
+    else if error&&!f[9].is_empty(){1}
+    else if error&&!f[7].is_empty(){2}
     else if retry&&!f[10].is_empty(){5}
     else{0};
 

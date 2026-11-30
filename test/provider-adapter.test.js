@@ -1296,7 +1296,7 @@ test('ChatGPT generation state ignores historical turn phrases and reports unkno
 });
 
 test('ChatGPT adapter builds a compact native browser observation snapshot', () => {
-    const chatgpt = getProvider('chatgpt');
+    const chatgpt = nativeFixture.attach(new ChatGPTAdapter());
     const user = new MockTestElement('article', {
         'data-testid': 'conversation-turn-1',
         'data-message-id': 'user-snapshot',
@@ -2150,16 +2150,16 @@ test('turn snapshot caches historical fingerprints without retaining message tex
     const first = adapter.getCommandTurnSnapshot(doc);
     assert.equal(reads, 6);
     const second = adapter.getCommandTurnSnapshot(doc);
-    assert.equal(reads, 8, 'only the two newest turns should require text extraction');
+    assert.equal(reads, 6, 'unchanged turns, including the latest assistant turn, should reuse metadata');
     assert.deepEqual(second.userTurns, first.userTurns);
     turns[0].setText('Edited prior message');
     adapter.invalidateTurnScanCache([{ target: turns[0] }]);
     const third = adapter.getCommandTurnSnapshot(doc);
-    assert.equal(reads, 11, 'one invalidated turn and the two newest must be rescanned');
+    assert.equal(reads, 7, 'only the invalidated turn should be rescanned');
     assert.notEqual(third.userTurns[0].fingerprint, first.userTurns[0].fingerprint);
     adapter.setTurnScanCacheEnabled(false);
     adapter.getCommandTurnSnapshot(doc);
-    assert.equal(reads, 17, 'disabled optimizer must not reuse old cache entries');
+    assert.equal(reads, 13, 'disabled optimizer must not reuse old cache entries');
 });
 
 test('deduplication retains canonical turns instead of generic parent wrappers', () => {
