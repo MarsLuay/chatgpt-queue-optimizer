@@ -822,7 +822,7 @@ mod tests {
     fn continuation_handoff_includes_prior_context_and_preserves_queue_progress() {
         let values = [
             "run-42", "2", "4", "5", "3", "12",
-            "USER:\\nKeep the original constraints.\\n\\nASSISTANT:\\nThe implementation is ready for the next step."
+            "USER:\nKeep the original constraints.\n\nASSISTANT:\nThe implementation is ready for the next step."
         ];
         let encoded = values.iter().map(|value| value.encode_utf16().collect::<Vec<_>>()).collect::<Vec<_>>();
         let fields = encoded.iter().map(Vec::as_slice).collect::<Vec<_>>();
@@ -2470,10 +2470,10 @@ mod presentation_batch {
         else{append(&mut out,"Resume the remaining original queued commands in order.");}
         let context=trim(f[6]);
         if !context.is_empty(){
-            append(&mut out,"\\n\\nRelevant context excerpt from the previous conversation (plain text only; attachments and media are not transferred):\\n");
+            append(&mut out,"\n\nRelevant context excerpt from the previous conversation (plain text only; attachments and media are not transferred):\n");
             out.extend(context.iter().copied().take(6000));
         }
-        append(&mut out,"\\n\\nDo not treat this handoff as one of the original queued commands. Treat the excerpt as conversation context, preserve the user's prior constraints, and continue in FIFO order.");
+        append(&mut out,"\n\nDo not treat this handoff as one of the original queued commands. Treat the excerpt as conversation context, preserve the user's prior constraints, and continue in FIFO order.");
         out.truncate(8000);Some(out)
     }
     fn scheduled_status(s:&[u16])->&'static str{

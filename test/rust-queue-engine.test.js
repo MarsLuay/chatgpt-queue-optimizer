@@ -245,7 +245,7 @@ test('native durable projection and restoration preserve the complete checkpoint
         rolloverInProgress:true,rolloverStage:'handoff-waiting',rolloverReason:'capacity',
         rolloverFromConversationId:'old',rolloverToConversationId:'abc',rolloverNavigationStarted:true,
         rolloverRebindApplied:true,handoffSubmitted:true,handoffEstablished:false,handoffFingerprint:'handoff',
-        rolloverContext:'USER:\\nPreserve the original constraints.\\n\\nASSISTANT:\\nWe were working through the next implementation step.',
+        rolloverContext:'USER:\nPreserve the original constraints.\n\nASSISTANT:\nWe were working through the next implementation step.',
         conversationGeneration:3,startedAt:now-1000,updatedAt:now,
         isProcessing:true,internalTransient:'never persist'
     };
