@@ -931,9 +931,9 @@ mod live_state {
     }
     // Five length-prefixed JSON values: phase, user turn, assistant turn,
     // response source and research preview. The frame is wiped after use.
-    fn wait_frame(input:&[u8])->Option<[&[u8];5]>{
+    fn wait_frame(input:&[u8])->Option<[&[u8];7]>{
         let mut at=0usize;
-        let mut values:[&[u8];5]=[&[];5];
+        let mut values:[&[u8];7]=[&[];7];
         for value in values.iter_mut(){
             let len=u32::from_le_bytes(input.get(at..at+4)?.try_into().ok()?) as usize;
             at=at.checked_add(4)?;
@@ -1345,7 +1345,7 @@ mod live_state {
             let mut input=std::mem::take(&mut self.input);
             let result=(||{
                 if !now.is_finite()||now<0.0{return u32::MAX;}
-                let Some([phase,user,assistant,source,preview])=wait_frame(&input)else{return u32::MAX;};
+                let Some([phase,user,assistant,source,preview,command_user,command_fingerprint])=wait_frame(&input)else{return u32::MAX;};
                 if preview.len()<2||preview.first()!=Some(&b'"')||preview.last()!=Some(&b'"'){return u32::MAX;}
                 let Some(job)=self.jobs.get_mut(&id)else{return u32::MAX;};
                 if !job.truth("isRunning")||job.truth("isPaused")||job.truth("isStopped"){return u32::MAX;}
@@ -1398,10 +1398,17 @@ mod live_state {
                         ((preview_changed as u32)<<13)|((heartbeat as u32)<<15);
                 }else{
                     let seen=job.get("sawGenerating")==TRUE||job.get("sawDeepResearch")==TRUE;
-                    let settle_flags=((flags>>7)&1)|(((flags>>8)&1)<<1)|
-                        (((flags>>9)&1)<<2)|(((flags>>10)&1)<<3)|
-                        (((flags>>11)&1)<<4)|(((flags>>12)&1)<<5)|
-                        ((seen as u32)<<6)|(((flags>>13)&1)<<7)|
+                    let wait_existing=flags&(1<<7)!=0;
+                    let has_binding=!wait_existing&&(present(command_user)||present(command_fingerprint));
+                    let binding_matches=!present(command_user)||!present(user)||user==command_user;
+                    let page_active=flags&(1<<6)!=0;
+                    let transient_idle=phase==b"\"transient-idle\"";
+                    let terminal_phase=phase==b"\"terminal\"";
+                    let phase_absent=!present(phase);
+                    let settle_flags=(wait_existing as u32)|((page_active as u32)<<1)|
+                        ((transient_idle as u32)<<2)|((has_binding as u32)<<3)|
+                        ((terminal_phase as u32)<<4)|((binding_matches as u32)<<5)|
+                        ((seen as u32)<<6)|((phase_absent as u32)<<7)|
                         (((flags>>4)&1)<<8);
                     let settlement=wait.settle(settle_flags,needed.clamp(1,32767));
                     let action=settlement&255;
@@ -1427,7 +1434,7 @@ mod live_state {
                             }
                         }
                     }
-                    let heartbeat=flags&(1<<14)!=0&&wait.progress_log(now)!=0;
+                    let heartbeat=flags&(1<<8)!=0&&wait.progress_log(now)!=0;
                     result=action|((confirmed as u32)<<8)|((heartbeat as u32)<<15);
                 }
 

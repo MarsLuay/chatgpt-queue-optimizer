@@ -2571,19 +2571,14 @@ async function waitForTabResponse(tabId, context = {}) {
                     const phase=String(responseState?.phase||'');
                     const observation=globalThis.CpoQueueEngine?.waitObservation(state,responseState,queueSettings.queueDeepResearchAware);
                     if(!observation){resolve({ok:false,error:'Native response classifier unavailable.',details:{failureClass:'non-retryable'}});return;}
-                    const pageActive=!!state.generating||observation.deep||phase==='active'||observation.incomplete;
-                    const bindingMatches=!commandBinding.userTurnId||!responseState?.userTurnId||
-                        responseState.userTurnId===commandBinding.userTurnId;
                     const transitionFlags=Number(observation.failure||0)|
                         (Number(observation.deep)<<3)|(Number(observation.incomplete)<<4)|
                         (Number(observation.generating)<<5)|(Number(observation.active)<<6)|
-                        (Number(!!context.waitForExistingGeneration)<<7)|(Number(pageActive)<<8)|
-                        (Number(phase==='transient-idle')<<9)|(Number(hasCommandBinding)<<10)|
-                        (Number(phase==='terminal')<<11)|(Number(bindingMatches)<<12)|
-                        (Number(!phase)<<13)|(Number(unlimited)<<14);
+                        (Number(!!context.waitForExistingGeneration)<<7)|(Number(unlimited)<<8);
                     const decision=jobs.waitTransition(job,lease,transitionFlags,requiredConfirmSamples,[
                         phase,responseState?.userTurnId||null,responseState?.assistantTurnId||null,
-                        String(responseState?.source||''),String(state.researchStatusPreview||'')
+                        String(responseState?.source||''),String(state.researchStatusPreview||''),
+                        commandBinding.userTurnId||null,commandBinding.commandFingerprint||''
                     ]);
                     if(decision==null){
                         resolve({ok:false,error:'Native response transition unavailable.',details:{failureClass:'non-retryable'}});return;

@@ -604,7 +604,7 @@ const HOST:&str=r####"(() => {
                 const id=ids.get(job);
                 if(!id||handles.get(ownerTabs.get(job))!==job)return null;
                 return native(e=>{
-                    if(!Array.isArray(values)||values.length!==5)return null;
+                    if(!Array.isArray(values)||values.length!==7)return null;
                     const encoded=values.map(value=>encoder.encode(JSON.stringify(value)));
                     const length=encoded.reduce((sum,bytes)=>sum+4+bytes.length,0);
                     if(length>64*1024*1024)return null;
