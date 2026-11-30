@@ -639,8 +639,14 @@ const HOST:&str=r####"(() => {
                 }
                 case 171:{
                     const token=b?ctx.adapter.turnCacheToken(ctx.node):0;
-                    const readText=()=>ctx.rawText??(ctx.rawText=String(ctx.node?.innerText||ctx.node?.textContent||''));
+                    let cacheMiss=false;
+                    const readText=()=>{
+                        cacheMiss=true;
+                        return ctx.rawText??(ctx.rawText=String(ctx.node?.innerText||ctx.node?.textContent||''));
+                    };
                     ctx.metadata=requireNative(globalThis.CpoQueueEngine?.providerTurnMetadata(b?ctx.adapter._turnCacheScope:0,token,a,readText));
+                    // Native invokes the lazy reader only on a real lookup miss.
+                    ctx.adapter.recordObservationMetric?.(b&&token?(cacheMiss?'metadataMisses':'metadataHits'):'metadataBypasses');
                     return Number(ctx.metadata.hasText)|(Number(ctx.metadata.fingerprint===ctx.expectedTextFingerprint)<<1);
                 }
                 case 173:{
@@ -653,7 +659,11 @@ const HOST:&str=r####"(() => {
                 case 174:{
                     const node=ctx.node;
                     const cached=ctx.adapter.turnObservationFacts?.(node);
-                    if(cached!==undefined)return cached;
+                    if(cached!==undefined){
+                        ctx.adapter.recordObservationMetric?.('assistantFactsHits');
+                        return cached;
+                    }
+                    ctx.adapter.recordObservationMetric?.(ctx.adapter._turnScanCacheEnabled?'assistantFactsMisses':'assistantFactsBypasses');
                     const streaming=!!node.querySelector?.('[data-message-streaming="true"], [data-is-streaming="true"], .result-streaming');
                     // These nested synchronous observations use their own
                     // call-local contexts. Restore the outer scan even on error.
@@ -1395,6 +1405,15 @@ const HOST:&str=r####"(() => {
             this._turnCacheTokens=new WeakMap();
             this._turnObservationCache=new WeakMap();
             this._browserObservationState=null;
+            // Fixed-size, tab-local counters only. Never retain message text or IDs.
+            this._observationMetrics={
+                snapshotRequests:0,snapshotHits:0,snapshotMisses:0,snapshotRebuilds:0,snapshotFailures:0,
+                observerBypasses:0,bindingChanges:0,mutationBatches:0,relevantMutations:0,ignoredMutations:0,
+                structuralInvalidations:0,turnInvalidations:0,
+                metadataHits:0,metadataMisses:0,metadataBypasses:0,
+                assistantFactsHits:0,assistantFactsMisses:0,assistantFactsBypasses:0,
+                turnListHits:0,turnListMisses:0,lastRebuildMs:0,totalRebuildMs:0,maxRebuildMs:0
+            };
             this._turnListCache = null;
             this._turnListCacheTimer = null;
             this._nativeMessageDiscovery = null;
@@ -1419,9 +1438,22 @@ const HOST:&str=r####"(() => {
             this._turnCacheTokens=new WeakMap();
             this._turnObservationCache=new WeakMap();
         }
+        recordObservationMetric(key, amount=1){
+            const metrics=this._observationMetrics;
+            if(Object.hasOwn(metrics,key))metrics[key]=Math.min(Number.MAX_SAFE_INTEGER,metrics[key]+amount);
+        }
+        getBrowserObservationDiagnostics(){
+            const m=this._observationMetrics;
+            return {...m,revision:this._browserObservationState?.revision??null,
+                observerActive:!!this._browserObservationState?.observer,
+                snapshotHitRate:m.snapshotRequests?m.snapshotHits/m.snapshotRequests:0,
+                metadataHitRate:m.metadataHits+m.metadataMisses?m.metadataHits/(m.metadataHits+m.metadataMisses):0,
+                averageRebuildMs:m.snapshotRebuilds?m.totalRebuildMs/m.snapshotRebuilds:0};
+        }
         invalidateNativeTurn(node){
-            this._turnObservationCache?.delete(node);
+            const factsInvalidated=this._turnObservationCache?.delete(node);
             const token=this._turnCacheTokens.get(node);
+            if(token||factsInvalidated)this.recordObservationMetric('turnInvalidations');
             if(token){
                 globalThis.CpoQueueEngine?.invalidateProviderTurn(this._turnCacheScope,token);
                 this._turnCacheTokens.delete(node);
@@ -1493,7 +1525,11 @@ const HOST:&str=r####"(() => {
         invalidateBrowserObservation(doc, mutations) {
             const state=this._browserObservationState;
             if(!state||state.doc!==doc)return false;
-            const relevant=Array.from(mutations||[]).filter(record=>this.isObservationRelevantMutation(record));
+            const records=Array.from(mutations||[]);
+            const relevant=records.filter(record=>this.isObservationRelevantMutation(record));
+            this.recordObservationMetric('mutationBatches');
+            this.recordObservationMetric('relevantMutations',relevant.length);
+            this.recordObservationMetric('ignoredMutations',records.length-relevant.length);
             if(!relevant.length)return false;
             state.revision=state.revision>=Number.MAX_SAFE_INTEGER?1:state.revision+1;
             state.dirty=true;
@@ -1535,7 +1571,10 @@ const HOST:&str=r####"(() => {
         invalidateTurnScanCache(mutations) {
             if (!this._turnScanCacheEnabled) return;
             const structural=requireNative(this._nativeLifecycle?.mutations(mutations,1,false,this));
-            if(structural)this.clearTurnListCache();
+            if(structural){
+                this.recordObservationMetric('structuralInvalidations');
+                this.clearTurnListCache();
+            }
         }
 
         getCompatibilityContract() {
@@ -1608,7 +1647,11 @@ const HOST:&str=r####"(() => {
             const now = Date.now();
             const cache = this._turnListCache;
             const plan=requireNative(this._nativeLifecycle?.providerCachePlan(this._turnScanCacheEnabled,cache?.doc===doc,!!cache,cache?.createdAt??NaN,now));
-            if(plan===1&&requireNative(this._nativeLifecycle?.cacheNodesValid(1,cache.createdAt,cache.nodes,now)))return cache.nodes;
+            if(plan===1&&requireNative(this._nativeLifecycle?.cacheNodesValid(1,cache.createdAt,cache.nodes,now))){
+                this.recordObservationMetric('turnListHits');
+                return cache.nodes;
+            }
+            this.recordObservationMetric('turnListMisses');
             this.clearTurnListCache();
             const nodes=requireNative(this._nativeLifecycle?.providerTurns(doc,selectors));
             if(plan!==0){
@@ -1650,7 +1693,9 @@ const HOST:&str=r####"(() => {
 
         getBrowserObservationSnapshot(doc = (typeof document !== 'undefined' ? document : null), binding = {}) {
             if(!doc)return null;
+            this.recordObservationMetric('snapshotRequests');
             const state=this.ensureBrowserObservationObserver(doc);
+            if(!state)this.recordObservationMetric('observerBypasses');
             if(state){
                 const pending=state.observer.takeRecords?.()||[];
                 if(pending.length)this.invalidateBrowserObservation(doc,pending);
@@ -1662,8 +1707,16 @@ const HOST:&str=r####"(() => {
                 binding.userTurnId||'',binding.assistantTurnId||'',binding.conversationId||'',
                 binding.commandFingerprint||'',identity?.key||'',url,doc.title||''
             ]);
-            if(state&&!state.dirty&&state.snapshot&&state.bindingKey===bindingKey)return state.snapshot;
-
+            if(state&&!state.dirty&&state.snapshot&&state.bindingKey===bindingKey){
+                this.recordObservationMetric('snapshotHits');
+                return state.snapshot;
+            }
+            if(state?.snapshot&&state.bindingKey!==bindingKey)this.recordObservationMetric('bindingChanges');
+            this.recordObservationMetric('snapshotMisses');
+            const clock=()=>globalThis.performance?.now?.()??Date.now();
+            const started=clock();
+            let rebuilt=false;
+            try{
             const turns=this.getConversationTurns(doc);
             const observed=this._nativeLifecycle?.providerObserveGeneration(this,doc,turns);
             if(!observed)return null;
@@ -1686,7 +1739,18 @@ const HOST:&str=r####"(() => {
                 state.bindingKey=bindingKey;
                 state.dirty=false;
             }
+            rebuilt=true;
             return result;
+            }finally{
+                if(rebuilt){
+                    const elapsed=Math.max(0,clock()-started);
+                    const m=this._observationMetrics;
+                    this.recordObservationMetric('snapshotRebuilds');
+                    m.lastRebuildMs=elapsed;
+                    m.totalRebuildMs+=elapsed;
+                    m.maxRebuildMs=Math.max(m.maxRebuildMs,elapsed);
+                }else this.recordObservationMetric('snapshotFailures');
+            }
         }
 
         getCommandResponseState(doc = (typeof document !== 'undefined' ? document : null), binding = {}, generationState = null) {

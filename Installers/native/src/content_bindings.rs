@@ -289,7 +289,8 @@ const HOST:&str=r####"(() => {
               browserEngine: this.browserEngine?.status || 'not loaded',
               optimizerEngine: this.nativeCoreState === 'Rust/WASM' ? 'Rust/WASM' : 'Unavailable (' + (this.nativeCoreState || 'not loaded') + ')',
               resources: this.getResourceDiagnostics(messages),
-              performance: { ...this.state.perf }
+              performance: { ...this.state.perf,
+                browserObservation: this.provider?.getBrowserObservationDiagnostics?.() ?? null }
             }
           });
 

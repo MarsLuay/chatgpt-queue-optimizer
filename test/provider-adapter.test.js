@@ -1452,8 +1452,39 @@ test('browser observations reuse clean snapshots and invalidate only the changed
     assert.equal(userReads, 2, 'a structural conversation change resets the bounded turn cache');
     assert.equal(assistantReads, 3);
 
+    const metrics = adapter.getBrowserObservationDiagnostics();
+    assert.equal(metrics.snapshotRequests, 7);
+    assert.equal(metrics.snapshotHits, 2);
+    assert.equal(metrics.snapshotMisses, 5);
+    assert.equal(metrics.snapshotRebuilds, 5);
+    assert.equal(metrics.snapshotFailures, 0);
+    assert.equal(metrics.metadataMisses, 6);
+    assert.equal(metrics.metadataHits, 5);
+    assert.equal(metrics.assistantFactsMisses, 3);
+    assert.equal(metrics.assistantFactsHits, 2);
+    assert.equal(metrics.turnInvalidations, 1);
+    assert.equal(metrics.structuralInvalidations, 1);
+    assert.equal(metrics.relevantMutations, 4);
+    assert.equal(metrics.ignoredMutations, 1);
+    assert.equal(metrics.mutationBatches, 5);
+    assert.equal(metrics.revision, 4);
+    assert.equal(metrics.observerActive, true);
+    assert.equal(metrics.snapshotHitRate, 2/7);
+    assert.equal(metrics.metadataHitRate, 5/11);
+    assert.ok(Number.isFinite(metrics.lastRebuildMs) && metrics.lastRebuildMs >= 0);
+    assert.ok(metrics.maxRebuildMs >= metrics.lastRebuildMs);
+    assert.equal(metrics.averageRebuildMs, metrics.totalRebuildMs/5);
+    metrics.snapshotHits = 999;
+    assert.equal(adapter.getBrowserObservationDiagnostics().snapshotHits, 2, 'diagnostics are detached from live counters');
+    assert.equal(JSON.stringify(metrics).includes('The original user prompt'), false);
+
+    adapter.getBrowserObservationSnapshot(doc, {...binding, assistantTurnId:'assistant-incremental'});
+    assert.equal(adapter.getBrowserObservationDiagnostics().bindingChanges, 1);
+    assert.equal(adapter.getBrowserObservationDiagnostics().snapshotRebuilds, 6);
     adapter.setTurnScanCacheEnabled(false);
     assert.equal(observer.disconnected, true);
+    assert.equal(adapter.getBrowserObservationDiagnostics().observerActive, false);
+    assert.equal(adapter.getBrowserObservationDiagnostics().snapshotRebuilds, 6);
 });
 
 test('ChatGPTAdapter detects and clicks retry / regenerate button', () => {
