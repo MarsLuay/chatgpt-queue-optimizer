@@ -41,6 +41,8 @@ const HOST:&str=r####"(() => {
         enterQueueListenerAttached: false,
         submissionObserverAttached: false,
         inlineQueueInFlight: false,
+        pendingQueueBubbles: [],
+        pendingQueueObserver: null,
         lastQueuedAt: 0,
         lastQueuedText: '',
         enterDiagnostics: [],
@@ -1108,6 +1110,7 @@ const HOST:&str=r####"(() => {
       this.state.lastQueuedAt = Date.now();
       this.state.lastQueuedText = text;
       const queuedText = text;
+      const pendingBubble = this.addPendingQueueBubble(queuedText);
 
       if (typeof chrome !== 'undefined' && chrome.runtime?.sendMessage) {
         try {
@@ -1129,8 +1132,9 @@ const HOST:&str=r####"(() => {
 
             if (error || !response || !response.ok) {
               const errMsg = error?.message || response?.error || 'Could not add message to queue.';
+              this.removePendingQueueBubble(pendingBubble);
               if (diagnostic) {
-                diagnostic.enqueueResult = `error: ${errMsg}`;
+                diagnostic.enqueueResult = 'error: ' + errMsg;
               }
               this.showInlineQueueToast(errMsg, 'error');
               return;
@@ -1138,6 +1142,9 @@ const HOST:&str=r####"(() => {
 
             if (diagnostic) {
               diagnostic.enqueueResult = 'success';
+            }
+            if (pendingBubble?.label) {
+              pendingBubble.label.textContent = 'Queued for next turn';
             }
 
             // Only clear the text that was captured for this enqueue. If the
@@ -1154,16 +1161,109 @@ const HOST:&str=r####"(() => {
           });
         } catch (err) {
           this.state.inlineQueueInFlight = false;
+          this.removePendingQueueBubble(pendingBubble);
           if (diagnostic) {
-            diagnostic.enqueueResult = `error: ${err.message || 'runtime sendMessage failed'}`;
+            diagnostic.enqueueResult = 'error: ' + (err.message || 'runtime sendMessage failed');
           }
           this.showInlineQueueToast(err.message || 'Could not add message to queue.', 'error');
         }
       } else {
         this.state.inlineQueueInFlight = false;
+        this.removePendingQueueBubble(pendingBubble);
         if (diagnostic) {
           diagnostic.enqueueResult = 'error: chrome.runtime unavailable';
         }
+      }
+    }
+
+    addPendingQueueBubble(text) {
+      try {
+        const messages = this.getMessageNodes();
+        let container = this.state.container;
+        if (!container || (messages.length && !messages.every(message => container.contains?.(message)))) {
+          container = messages[0]?.parentElement || this.getMainRoot() || document.body;
+          while (container && messages.length &&
+            !messages.every(message => container.contains?.(message))) {
+            container = container.parentElement;
+          }
+        }
+        if (!container || typeof container.appendChild !== 'function') return null;
+
+        const bubble = document.createElement('div');
+        bubble.setAttribute('class', 'cpo-pending-queue-message');
+        bubble.setAttribute('role', 'status');
+        bubble.setAttribute('aria-live', 'polite');
+        const label = document.createElement('div');
+        label.setAttribute('class', 'cpo-pending-queue-label');
+        label.textContent = 'Adding to queue…';
+        const body = document.createElement('div');
+        body.setAttribute('class', 'cpo-pending-queue-text');
+        body.textContent = String(text);
+        bubble.appendChild(label);
+        bubble.appendChild(body);
+        container.appendChild(bubble);
+
+        const record = { text: String(text), baselineCount: messages.length, element: bubble, label };
+        this.state.pendingQueueBubbles ||= [];
+        this.state.pendingQueueBubbles.push(record);
+        this.observePendingQueueBubbles();
+        return record;
+      } catch {
+        return null;
+      }
+    }
+
+    observePendingQueueBubbles() {
+      if (this.state.pendingQueueObserver || typeof MutationObserver === 'undefined') return;
+      const target = document.body || this.state.container;
+      if (!target) return;
+      const observer = new MutationObserver(() => this.reconcilePendingQueueBubbles());
+      observer.observe(target, { childList: true, subtree: true, characterData: true });
+      this.state.pendingQueueObserver = observer;
+    }
+
+    removePendingQueueBubble(record) {
+      if (!record) return;
+      if (record.element?.parentElement) {
+        record.element.parentElement.removeChild(record.element);
+      }
+      this.state.pendingQueueBubbles = (this.state.pendingQueueBubbles || []).filter(item => item !== record);
+      if (!this.state.pendingQueueBubbles.length) {
+        this.state.pendingQueueObserver?.disconnect();
+        this.state.pendingQueueObserver = null;
+      }
+    }
+
+    reconcilePendingQueueBubbles() {
+      const pending = this.state.pendingQueueBubbles || [];
+      if (!pending.length) {
+        this.state.pendingQueueObserver?.disconnect();
+        this.state.pendingQueueObserver = null;
+        return;
+      }
+      this.clearMessageCache();
+      const messages = this.getMessageNodes();
+      const normalize = value => String(value || '').replace(/\u200b/g, '').replace(/\s+/g, ' ').trim();
+      const remaining = [];
+      for (const record of pending) {
+        const start = Math.min(record.baselineCount, messages.length);
+        const sent = messages.slice(start).some(node => {
+          if (!node || node === record.element || record.element?.contains?.(node)) return false;
+          const role = node.getAttribute?.('data-message-author-role') ||
+            node.querySelector?.('[data-message-author-role]')?.getAttribute?.('data-message-author-role') || '';
+          if (role && role !== 'user') return false;
+          return normalize(node.innerText || node.textContent) === normalize(record.text);
+        });
+        if (sent) {
+          if (record.element?.parentElement) record.element.parentElement.removeChild(record.element);
+        } else {
+          remaining.push(record);
+        }
+      }
+      this.state.pendingQueueBubbles = remaining;
+      if (!remaining.length) {
+        this.state.pendingQueueObserver?.disconnect();
+        this.state.pendingQueueObserver = null;
       }
     }
 

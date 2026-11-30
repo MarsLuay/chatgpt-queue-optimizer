@@ -84,6 +84,35 @@
   background: rgba(146, 25, 25, 0.96);
 }
 
+.cpo-pending-queue-message {
+  box-sizing: border-box;
+  width: min(48rem, calc(100% - 2rem));
+  margin: 14px auto;
+  padding: 12px 16px;
+  border: 1px dashed rgba(120, 130, 145, 0.55);
+  border-radius: 16px;
+  background: rgba(120, 130, 145, 0.09);
+  color: inherit;
+  text-align: left;
+}
+
+.cpo-pending-queue-label {
+  margin-bottom: 6px;
+  color: rgba(120, 130, 145, 0.95);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+}
+
+.cpo-pending-queue-text {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+
 /* Dark mode support */
 [data-theme="dark"] .cpo-more-banner {
   background: rgba(255, 255, 255, 0.05);

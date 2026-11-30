@@ -1510,3 +1510,42 @@ test('optimizer refresh scans the message list only once when selecting its cont
   optimizer.refresh();
   assert.equal(scans, 1);
 });
+
+test('queued Enter prompt is shown in the conversation until its real user turn appears', async () => {
+  const { dom, optimizer } = await setupTestEnv();
+  const thread = dom.document.createElement('main');
+  const previousTurn = dom.document.createElement('article');
+  previousTurn.setAttribute('data-message-author-role', 'assistant');
+  previousTurn.textContent = 'Previous answer';
+  previousTurn.innerText = 'Previous answer';
+  thread.appendChild(previousTurn);
+  dom.document.body.appendChild(thread);
+
+  let turns = [previousTurn];
+  optimizer.state.container = thread;
+  optimizer.getMessageNodes = () => turns;
+
+  const composer = dom.document.createElement('div');
+  composer.id = 'prompt-textarea';
+  composer.setAttribute('contenteditable', 'true');
+  composer.innerText = 'Continue with the next step';
+  composer.textContent = 'Continue with the next step';
+  dom.document.body.appendChild(composer);
+
+  optimizer.queueComposerMessage('Continue with the next step', composer);
+  const bubble = thread.querySelector('.cpo-pending-queue-message');
+  assert.ok(bubble);
+  assert.equal(thread.querySelector('.cpo-pending-queue-text').textContent, 'Continue with the next step');
+
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(thread.querySelector('.cpo-pending-queue-label').textContent, 'Queued for next turn');
+
+  const sentTurn = dom.document.createElement('article');
+  sentTurn.setAttribute('data-message-author-role', 'user');
+  sentTurn.textContent = 'Continue with the next step';
+  sentTurn.innerText = 'Continue with the next step';
+  thread.appendChild(sentTurn);
+  turns = [previousTurn, sentTurn];
+  optimizer.reconcilePendingQueueBubbles();
+  assert.equal(bubble.parentElement, null);
+});
