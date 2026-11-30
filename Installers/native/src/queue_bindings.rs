@@ -1176,6 +1176,9 @@ const HOST:&str=r####"(() => {
         const v=batch(28,[provider,status,alerts,Number(assistantError)]);
         return v?.length===7?{statusText:v[0],research:v[1],error:v[2],snippet:v[3],deep:v[4]==='1',timeout:v[5]==='1',capacity:v[6]==='1'}:null;
     }
+    function providerDiagnostics(flags,count,valid){
+        return batch(29,[flags,count,Number(!!valid)]);
+    }
     // One typed interface for browser-derived generation, command-response
     // and wait observations. JavaScript marshals facts; Rust normalizes them.
     function responseObservation(mode,fields){
