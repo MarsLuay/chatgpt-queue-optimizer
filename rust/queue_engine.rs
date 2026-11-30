@@ -707,7 +707,7 @@ pub extern "C" fn cpo_log_sensitive(len:u32)->u32 {
 
 // Browser message/API dispatch tables. Unknown names never authorize effects.
 const CONTENT_EVENTS: &[&[u8]] = &[b"GET_NATIVE_SUBMISSION_CAPABILITY",b"NATIVE_SUBMIT_PROMPT",b"TOGGLE_OPTIMIZER",b"UPDATE_CONFIG",b"CPO_HISTORY_BATCH",b"CAN_DISCARD_INACTIVE_TAB",b"GET_STATUS",b"GET_CONVERSATION_IDENTITY",b"CHECK_GENERATION_STATE",b"GET_COMMAND_TURN_SNAPSHOT",b"GET_COMMAND_RESPONSE_STATE",b"INSPECT_GENERATION_STATE",b"CLICK_RETRY_BUTTON",b"RELOAD_PAGE",b"GET_ENTER_DIAGNOSTICS",b"DEBUG_MESSAGES"];
-const BACKGROUND_EVENTS: &[&[u8]] = &[b"authorizeNativeQueueClick",b"discardHistorySource",b"startSequence",b"enqueueMessage",b"retryPausedJob",b"stopSequence",b"stopAllSequences",b"getRunningJobs",b"getQueueDebugLogs",b"clearQueueDebugLogs",b"logAutomationEvent",b"scheduleMessage",b"listScheduledMessages",b"cancelScheduledMessage",b"deleteScheduledMessage",b"retryScheduledMessage",b"openLiteForNavigation"];
+const BACKGROUND_EVENTS: &[&[u8]] = &[b"authorizeNativeQueueClick",b"discardHistorySource",b"startSequence",b"enqueueMessage",b"retryPausedJob",b"stopSequence",b"stopAllSequences",b"getRunningJobs",b"getQueueDebugLogs",b"clearQueueDebugLogs",b"logAutomationEvent",b"scheduleMessage",b"listScheduledMessages",b"cancelScheduledMessage",b"deleteScheduledMessage",b"retryScheduledMessage",b"openLiteForNavigation",b"browserObservationChanged"];
 
 fn event_code(domain:u32, input:&[u16])->u32 {
     let table=match domain {0=>CONTENT_EVENTS,1=>BACKGROUND_EVENTS,2=>API_EVENTS,_=>return 0};
@@ -747,6 +747,7 @@ mod tests {
     fn browser_event_dispatch() {
         assert_eq!(event_code(0,&"CPO_HISTORY_BATCH".encode_utf16().collect::<Vec<_>>()),5);
         assert_eq!(event_code(1,&"stopSequence".encode_utf16().collect::<Vec<_>>()),6);
+        assert_eq!(event_code(1,&"browserObservationChanged".encode_utf16().collect::<Vec<_>>()),18);
         assert_eq!(event_code(2,&"tabSend".encode_utf16().collect::<Vec<_>>()),9);
         assert_eq!(event_code(2,&"constructor".encode_utf16().collect::<Vec<_>>()),0);
         assert_eq!(cpo_content_event_kind(5),3);
@@ -1347,6 +1348,8 @@ mod live_state {
                             ((research as u32)<<3)|((progress as u32)<<4)
                     }
                 },
+                10=>wait.next_poll_delay(a,b),
+                11=>wait.mutation_wake_delay(b,now),
                 _=>u32::MAX
             };
             job.wait=Some(wait);
@@ -1492,7 +1495,11 @@ mod live_state {
             let facts=(!job.truth("isStopped")) as u32|(((job.truth("isRunning")&&!job.truth("isPaused")) as u32)<<1)|
                 (flags&12)|((job.truth("sawDeepResearch") as u32)<<4);
             let gate=super::cpo_background_poll_gate(facts,now-started,ordinary,research,now-last,stale);
-            if gate==0{job.wait.as_mut().unwrap().polling=true;}
+            if gate==0{
+                let wait=job.wait.as_mut().unwrap();
+                wait.polling=true;
+                wait.poll_started(now);
+            }
             gate
         }
         fn retry_tick(&self,id:u32,now:f64,slice:f64)->f64{

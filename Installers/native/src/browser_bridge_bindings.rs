@@ -1409,6 +1409,7 @@ const HOST:&str=r####"(() => {
             this._observationMetrics={
                 snapshotRequests:0,snapshotHits:0,snapshotMisses:0,snapshotRebuilds:0,snapshotFailures:0,
                 observerBypasses:0,bindingChanges:0,mutationBatches:0,relevantMutations:0,ignoredMutations:0,
+                wakeNotifications:0,periodicReconciliations:0,
                 structuralInvalidations:0,turnInvalidations:0,
                 metadataHits:0,metadataMisses:0,metadataBypasses:0,
                 assistantFactsHits:0,assistantFactsMisses:0,assistantFactsBypasses:0,
@@ -1522,6 +1523,14 @@ const HOST:&str=r####"(() => {
             return false;
         }
 
+        // One notification per completed observation request. No mutation
+        // payload or conversation content is sent to the background worker.
+        armBrowserObservationWake(callback){
+            const state=this._browserObservationState;
+            if(!state?.observer||typeof callback!=='function')return false;
+            state.wake={callback,expires:Date.now()+30000};
+            return true;
+        }
         invalidateBrowserObservation(doc, mutations) {
             const state=this._browserObservationState;
             if(!state||state.doc!==doc)return false;
@@ -1535,6 +1544,12 @@ const HOST:&str=r####"(() => {
             state.dirty=true;
             state.snapshot=null;
             this.invalidateTurnScanCache(relevant);
+            const wake=state.wake;
+            state.wake=null;
+            if(wake&&Date.now()<=wake.expires){
+                this.recordObservationMetric('wakeNotifications');
+                try{wake.callback();}catch{}
+            }
             return true;
         }
 
@@ -1708,8 +1723,15 @@ const HOST:&str=r####"(() => {
                 binding.commandFingerprint||'',identity?.key||'',url,doc.title||''
             ]);
             if(state&&!state.dirty&&state.snapshot&&state.bindingKey===bindingKey){
-                this.recordObservationMetric('snapshotHits');
-                return state.snapshot;
+                const age=Date.now()-state.snapshot.capturedAt;
+                if(age>=0&&age<8000){
+                    this.recordObservationMetric('snapshotHits');
+                    return state.snapshot;
+                }
+                // Reconcile even when browser mutations were not observable.
+                this.recordObservationMetric('periodicReconciliations');
+                this.clearTurnListCache();
+                this.clearNativeTurnMetadata();
             }
             if(state?.snapshot&&state.bindingKey!==bindingKey)this.recordObservationMetric('bindingChanges');
             this.recordObservationMetric('snapshotMisses');

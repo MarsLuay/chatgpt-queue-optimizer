@@ -10,10 +10,38 @@ pub(super) struct ResponseWait {
     last_persist:f64,
     signature:Vec<Vec<u8>>,
     research_preview:Vec<u8>,
+    unchanged_polls:u32,
+    last_poll_at:f64,
+    confirmation_pending:bool,
 }
 impl ResponseWait{
     pub fn new(token:u32,started:f64)->Self{
-        Self{token,polling:false,cursor:0,last_log:started,last_persist:0.0,signature:Vec::new(),research_preview:b"\"\"".to_vec()}
+        Self{token,polling:false,cursor:0,last_log:started,last_persist:0.0,signature:Vec::new(),research_preview:b"\"\"".to_vec(),unchanged_polls:0,last_poll_at:started,confirmation_pending:false}
+    }
+    // The host schedules timers, but the lease owns cadence and confirmation
+    // spacing. A missing observer preserves the original fixed cadence.
+    pub fn poll_started(&mut self,now:f64){self.last_poll_at=now;}
+    pub fn next_poll_delay(&mut self,decision:u32,base:u32)->u32{
+        let base=base.clamp(1,2_147_483_647);
+        let action=decision&255;
+        self.confirmation_pending=matches!(action,2|4|5)&&decision&256==0;
+        let unchanged=decision&(1<<16)!=0;
+        let observer=decision&(1<<17)!=0;
+        if !observer||self.confirmation_pending||!unchanged{
+            self.unchanged_polls=0;
+            return base;
+        }
+        self.unchanged_polls=self.unchanged_polls.saturating_add(1).min(3);
+        let factor=if action==32{1u32<<self.unchanged_polls.min(2)}
+            else if matches!(action,0|1|3){1u32<<self.unchanged_polls}else{1};
+        base.saturating_mul(factor).min(base.max(8000))
+    }
+    pub fn mutation_wake_delay(&self,base:u32,now:f64)->u32{
+        let base=base.clamp(1,2_147_483_647);
+        // Never accelerate an outstanding terminal confirmation. Otherwise
+        // bound streaming wakeups to at most one poll per 250ms (or base).
+        let min_spacing=if self.confirmation_pending{base}else{base.min(250)};
+        (f64::from(min_spacing)-(now-self.last_poll_at).max(0.0)).max(0.0).ceil() as u32
     }
     pub fn sample(&mut self,op:u32,needed:u32)->u32{
         let packed=super::cpo_background_wait_sample(self.cursor,op,needed);
@@ -182,6 +210,22 @@ mod tests{
         assert!(w.research_progress(b"\"\\ud800\"".to_vec(),false));
         assert!(!w.research_progress(b"\"\\ud800\"".to_vec(),false));
         assert!(w.research_progress(b"\"\\ud800\"".to_vec(),true));
+    }
+    #[test]fn adaptive_observation_cadence_preserves_confirmation_and_fallback(){
+        let mut w=ResponseWait::new(1,0.0);
+        let observed=1<<17;let unchanged=1<<16;
+        assert_eq!(w.next_poll_delay(32|observed,1000),1000);
+        assert_eq!(w.next_poll_delay(32|observed|unchanged,1000),2000);
+        assert_eq!(w.next_poll_delay(32|observed|unchanged,1000),4000);
+        assert_eq!(w.next_poll_delay(3|observed|unchanged,1000),8000);
+        w.poll_started(10000.0);
+        assert_eq!(w.mutation_wake_delay(1000,10100.0),150);
+        assert_eq!(w.mutation_wake_delay(1000,10300.0),0);
+        assert_eq!(w.next_poll_delay(4|observed|unchanged,1000),1000);
+        assert_eq!(w.mutation_wake_delay(1000,10300.0),700);
+        assert_eq!(w.next_poll_delay(3|unchanged,1000),1000);
+        assert_eq!(w.next_poll_delay(3|observed|unchanged,1000),2000);
+        assert_eq!(w.next_poll_delay(32|observed,1000),1000);
     }
     #[test]fn exact_heartbeat_and_poll_samples(){
         let mut w=ResponseWait::new(1,1000.0);

@@ -1405,7 +1405,11 @@ test('browser observations reuse clean snapshots and invalidate only the changed
     assert.ok(observer);
     assert.equal(observer.options.subtree, true);
     assert.equal(observer.options.characterData, true);
+    let wakeups=0;
+    assert.equal(adapter.armBrowserObservationWake(()=>wakeups++),true);
     observer.emit([{ type: 'characterData', target: assistant, addedNodes: [], removedNodes: [] }]);
+    assert.equal(wakeups,1);
+    assert.equal(adapter.getBrowserObservationDiagnostics().wakeNotifications,1);
 
     const third = adapter.getBrowserObservationSnapshot(doc, binding);
     assert.notEqual(third, first);
@@ -1467,6 +1471,7 @@ test('browser observations reuse clean snapshots and invalidate only the changed
     assert.equal(metrics.relevantMutations, 4);
     assert.equal(metrics.ignoredMutations, 1);
     assert.equal(metrics.mutationBatches, 5);
+    assert.equal(wakeups,1,'mutation notification is one-shot until rearmed');
     assert.equal(metrics.revision, 4);
     assert.equal(metrics.observerActive, true);
     assert.equal(metrics.snapshotHitRate, 2/7);

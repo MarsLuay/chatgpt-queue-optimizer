@@ -310,7 +310,14 @@ const HOST:&str=r####"(() => {
           if (this.provider && typeof this.provider.getBrowserObservationSnapshot === 'function') {
             const observation = this.provider.getBrowserObservationSnapshot(document, message.commandBinding || {});
             if (observation) {
-              sendResponse({ state: observation.generation, responseState: observation.responseState, observation });
+              const token=message.observationWakeToken;
+              const armed=typeof token==='string'&&token.length>0&&token.length<=128&&
+                this.provider.armBrowserObservationWake?.(()=>{
+                  if(!this.extensionActive)return;
+                  globalThis.CpoBrowserApi.invoke('runtimeSend',{action:'browserObservationChanged',observationWakeToken:token}).catch(()=>{});
+                })===true;
+              sendResponse({ state: observation.generation, responseState: observation.responseState, observation,
+                ...(armed?{observationWakeArmed:true}:{}) });
               break;
             }
           }

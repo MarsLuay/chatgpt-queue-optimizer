@@ -242,6 +242,9 @@ if (typeof importScripts === 'function') {
 
 if(typeof require==='function'&&!globalThis.CpoQueueEngine)require('./rust-queue-bridge.js');
 const jobs = globalThis.CpoQueueEngine.createLiveJobs();
+// Only live response waits register a wake effect. The opaque token prevents
+// delayed content messages from waking a replacement job or worker lease.
+const observationWakeEffects = new Map();
 
 let providerAdapterRegistry = typeof globalThis !== 'undefined' ? globalThis.ProviderAdapterRegistry : null;
 if (!providerAdapterRegistry && typeof require === 'function') {
@@ -696,6 +699,14 @@ globalThis.CpoBrowserApi.listen(
         }
         if (ready && !await extensionAllowed(1,code)) {
             sendResponse({ok:false,error:'The extension is turned off.'});
+            return true;
+        }
+        if (code === 18) {
+            const tabId=sender?.tab?.id;
+            const effect=observationWakeEffects.get(tabId);
+            const ok=sender?.frameId===0&&!!effect&&effect.token===request.observationWakeToken&&jobs.get(tabId)===effect.job;
+            if(ok)effect.wake();
+            sendResponse({ok});
             return true;
         }
         if (code === 17) {
@@ -2587,7 +2598,7 @@ async function waitForTabResponse(tabId, context = {}) {
     const ordinaryMaxWaitMs = Number(context.maxWaitMs) > 0 ? Number(context.maxWaitMs) : QUEUE_WAIT_POLICY.responseMaxWaitMs;
     const deepResearchMaxWaitMs = Number(context.deepResearchMaxWaitMs) > 0 ? Number(context.deepResearchMaxWaitMs) : QUEUE_WAIT_POLICY.deepResearchMaxWaitMs;
     const deepResearchStaleMs = Number(context.deepResearchStaleMs) > 0 ? Number(context.deepResearchStaleMs) : QUEUE_WAIT_POLICY.deepResearchStaleMs;
-    const checkIntervalMs = Number(context.checkIntervalMs) > 0 ? Number(context.checkIntervalMs) : QUEUE_WAIT_POLICY.checkIntervalMs;
+    const checkIntervalMs = Math.min(2147483647,Math.max(1,Math.ceil(Number(context.checkIntervalMs) > 0 ? Number(context.checkIntervalMs) : QUEUE_WAIT_POLICY.checkIntervalMs)));
     let sawGenerating = liveJob?.sawGenerating === true;
     let sawDeepResearch = liveJob?.sawDeepResearch === true;
     let lease;
@@ -2620,10 +2631,38 @@ async function waitForTabResponse(tabId, context = {}) {
     return new Promise((resolveRaw) => {
         let settled = false;
         let checkInterval = null;
+        let nextDue=Infinity,inFlight=false,pendingWake=false,lastSnapshot=null,nextDelay=checkIntervalMs;
+        const wakeToken=globalThis.crypto?.randomUUID?.()||String(Date.now())+':'+String(lease)+':'+Math.random();
+        const deadlineDelay=()=>{
+            if(unlimited)return Infinity;
+            const research=queueSettings.queueDeepResearchAware&&sawDeepResearch;
+            const deadline=startedAt+(research?deepResearchMaxWaitMs:ordinaryMaxWaitMs);
+            const staleDeadline=research?(Number(liveJob?.lastResearchProgressAt)||startedAt)+deepResearchStaleMs:Infinity;
+            return Math.max(0,Math.min(deadline,staleDeadline)-Date.now()+1);
+        };
+        const schedule=(delay,earlierOnly=false)=>{
+            if(settled)return;
+            const ms=Math.max(0,Math.min(delay,deadlineDelay(),2147483647));
+            const due=Date.now()+ms;
+            if(earlierOnly&&checkInterval!==null&&nextDue<=due)return;
+            if(checkInterval!==null)clearTimeout(checkInterval);
+            nextDue=due;
+            checkInterval=setTimeout(()=>{
+                checkInterval=null;nextDue=Infinity;pollGeneration();
+            },ms);
+        };
+        const wake=()=>{
+            if(settled)return;
+            if(inFlight){pendingWake=true;return;}
+            schedule(waitNative(11,0,checkIntervalMs)??checkIntervalMs,true);
+        };
+        const effect={token:wakeToken,job:liveJob,wake};
+        observationWakeEffects.set(tabId,effect);
         const resolve = (value) => {
             if (settled)return;
             settled = true;
-            if (checkInterval)clearInterval(checkInterval);
+            if(checkInterval!==null)clearTimeout(checkInterval);
+            if(observationWakeEffects.get(tabId)===effect)observationWakeEffects.delete(tabId);
             try{persistWaitSignals(true);}
             catch(error){console.warn('Native wait checkpoint could not be saved:',error);}
             finally{waitNative(6);resolveRaw(value);}
@@ -2652,12 +2691,12 @@ async function waitForTabResponse(tabId, context = {}) {
             }
         };
         const pollGeneration = () => {
-            if(settled){clearInterval(checkInterval);return;}
+            if(settled||inFlight)return;
             const job=jobs.get(tabId);
             if(job!==liveJob){resolve({ok:false,error:'Queue ownership changed or native wait unavailable.',details:{failureClass:'user-stop'}});return;}
             const pollFlags=(Number(unlimited)<<2)|(Number(queueSettings.queueDeepResearchAware)<<3);
             const gate=jobs.pollAdmit(liveJob,lease,pollFlags,Date.now(),startedAt,ordinaryMaxWaitMs,deepResearchMaxWaitMs,deepResearchStaleMs);
-            if(gate===5)return;
+            if(gate===5){schedule(checkIntervalMs);return;}
             if(gate==null){resolve({ok:false,error:'Native response poll admission unavailable.',details:{failureClass:'non-retryable'}});return;}
             if(gate===1||gate===2){
                 resolve({ok:false,error:gate===1?'Queue was stopped.':'Queue was paused.',
@@ -2673,8 +2712,9 @@ async function waitForTabResponse(tabId, context = {}) {
                 resolve({ok:false,error:'Deep Research stalled without progress.',
                     details:buildWaitDetails({failureClass:'stalled-research',stalledResearch:true})});return;
             }
+            inFlight=true;
             try{
-                sendTabMessage(tabId,{type:'CHECK_GENERATION_STATE',commandBinding}).then(response=>{
+                sendTabMessage(tabId,{type:'CHECK_GENERATION_STATE',commandBinding,observationWakeToken:wakeToken}).then(response=>{
                     if(settled)return;
                     if(jobs.get(tabId)!==liveJob||jobs.processing(job,2)!==1){
                         resolve({ok:false,error:'Queue ownership or activity changed during response polling.',details:{failureClass:'user-stop'}});return;
@@ -2702,6 +2742,12 @@ async function waitForTabResponse(tabId, context = {}) {
                     if(decision==null){
                         resolve({ok:false,error:'Native response transition unavailable.',details:{failureClass:'non-retryable'}});return;
                     }
+                    const sample=response?.observation;
+                    const observer=!!response?.observationWakeArmed&&sample?.schemaVersion===1;
+                    const snapshotKey=observer?JSON.stringify([sample.conversationKey,sample.revision,sample.capturedAt]):null;
+                    const unchanged=snapshotKey!==null&&snapshotKey===lastSnapshot;
+                    lastSnapshot=snapshotKey;
+                    nextDelay=waitNative(10,decision|(Number(unchanged)<<16)|(Number(observer)<<17),checkIntervalMs)??checkIntervalMs;
                     const action=decision&255;
                     sawGenerating=!!(decision&(1<<11));
                     sawDeepResearch=!!(decision&(1<<12));
@@ -2769,15 +2815,22 @@ async function waitForTabResponse(tabId, context = {}) {
                     if(settled)return;
                     resolve({ok:false,error:executionError.message||'Could not read ChatGPT tab.',
                         details:buildWaitDetails({failureClass:'transient',error:serializeError(executionError)})});
-                }).finally(()=>{waitNative(2);});
+                }).finally(()=>{
+                    waitNative(2);
+                    inFlight=false;
+                    if(settled)return;
+                    schedule(nextDelay);
+                    if(pendingWake){pendingWake=false;wake();}
+                });
             }catch(error){
+                inFlight=false;
                 waitNative(2);
                 resolve({ok:false,error:error?.message||'Could not inspect ChatGPT response state.',
                     details:buildWaitDetails({failureClass:'transient',error:serializeError(error)})});
             }
         };
-        checkInterval=setInterval(pollGeneration,checkIntervalMs);
-        if(!context.waitForExistingGeneration)pollGeneration();
+        if(context.waitForExistingGeneration)schedule(checkIntervalMs);
+        else pollGeneration();
     });
 }
 
