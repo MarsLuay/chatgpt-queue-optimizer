@@ -1862,7 +1862,7 @@ mod live_state {
                 },
                 20=>{ // Cancellation invalidates the native wait immediately.
                     job.set("isRunning",FALSE);job.set("isPaused",FALSE);job.set("isStopped",TRUE);
-                    job.wait=None;
+                    job.set("rolloverContext",EMPTY);job.wait=None;
                 },
                 21=>{ // resume confirmed command without resending
                     if !job.truth("isRunning")||job.truth("isPaused")||job.truth("isStopped")||
@@ -2471,10 +2471,10 @@ mod presentation_batch {
         let context=trim(f[6]);
         if !context.is_empty(){
             append(&mut out,"\n\nRelevant context excerpt from the previous conversation (plain text only; attachments and media are not transferred):\n");
-            out.extend(context.iter().copied().take(6000));
+            out.extend(context.iter().copied().take(8000));
         }
         append(&mut out,"\n\nDo not treat this handoff as one of the original queued commands. Treat the excerpt as conversation context, preserve the user's prior constraints, and continue in FIFO order.");
-        out.truncate(8000);Some(out)
+        out.truncate(10000);Some(out)
     }
     fn scheduled_status(s:&[u16])->&'static str{
         let lower=lower_ascii(trim(s));

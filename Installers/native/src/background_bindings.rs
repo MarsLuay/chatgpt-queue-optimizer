@@ -429,10 +429,10 @@ function captureRolloverContextInPage() {
         if (role !== 'user' && role !== 'assistant') continue;
         let value = String(node.innerText || node.textContent || '').replace(/\u200b/g, '').trim();
         if (!value) continue;
-        if (value.length > 1400) value = value.slice(0, 700) + '\n[...middle omitted...]\n' + value.slice(-700);
+        if (value.length > 800) value = value.slice(0, 400) + '\n[...middle omitted...]\n' + value.slice(-400);
         const entry = role.toUpperCase() + ':\n' + value;
         const prefix = entries.length ? '\n\n' : '';
-        const remaining = 7000 - used;
+        const remaining = 9000 - used;
         if (remaining <= prefix.length) break;
         const bounded = (prefix + entry).slice(0, remaining);
         entries.push(bounded);
@@ -461,7 +461,7 @@ async function captureRolloverContext(tabId, job) {
         const first = Array.isArray(result) ? result[0] : result;
         const value = first && typeof first === 'object' &&
             Object.prototype.hasOwnProperty.call(first, 'result') ? first.result : first;
-        return typeof value === 'string' ? value.slice(0, 7000) : '';
+        return typeof value === 'string' ? value.slice(0, 9000) : '';
     } catch {
         return '';
     }
