@@ -873,6 +873,7 @@ mod live_state {
         revision: u64,
         metadata: Option<(u64, Vec<u8>)>,
         wait: Option<super::background_runtime::ResponseWait>,
+        dispatch_stage: super::background_runtime::DispatchStage,
     }
     // Field indices are obtained from the canonical durable schema.
     fn field(name:&str)->usize{super::DURABLE_FIELDS.iter().position(|f|f.name==name).expect("known job field")}
@@ -996,7 +997,7 @@ mod live_state {
             out.push(b'}');out
         }
         fn new() -> Self {
-            Self { fields: vec![None; super::DURABLE_FIELDS.len()+1], queue: VecDeque::new(), revision: 0, metadata: None, wait:None }
+            Self { fields: vec![None; super::DURABLE_FIELDS.len()+1], queue: VecDeque::new(), revision: 0, metadata: None, wait:None, dispatch_stage:super::background_runtime::DispatchStage::Ready }
         }
         fn dirty(&mut self, revision: u64) { self.revision = revision; self.metadata = None; }
     }
@@ -1332,9 +1333,9 @@ mod live_state {
             let active=job.truth("isRunning")&&!job.truth("isPaused")&&!job.truth("isStopped");
             match op{
                 0 if active&&!job.fields[slot].as_deref().is_some_and(present)=>{
-                    job.fields[slot]=Some(TRUE.to_vec());1
+                    job.fields[slot]=Some(TRUE.to_vec());job.dispatch_stage=super::background_runtime::DispatchStage::Ready;1
                 },
-                1=>{job.fields[slot]=Some(FALSE.to_vec());1},
+                1=>{job.fields[slot]=Some(FALSE.to_vec());job.dispatch_stage=super::background_runtime::DispatchStage::Finished;1},
                 2=>active as u32,
                 3=>if job.truth("isStopped"){1}else if !job.truth("isPaused")&&job.remaining()==0{2}else{0},
                 4=>(active&&!job.fields[slot].as_deref().is_some_and(present)) as u32,
@@ -1343,6 +1344,48 @@ mod live_state {
                 7=>if job.truth("isPaused"){1}else if job.truth("isRunning"){2}else if job.truth("isStopped"){3}else{0},
                 _=>0
             }
+        }
+        // Native continuation machine. The host supplies effect outcomes and
+        // executes only the returned effect; it does not choose the next stage.
+        // Effects: 0 return, 1 rollover, 2 terminal bookkeeping, 3 wait,
+        // 4 retry wait, 5 recovery, 6 validate, 7 idle, 8 send, 9 delay,
+        // 10 mismatch pause, 11 stopped cleanup, 12 completed cleanup.
+        fn dispatch_effect(&mut self,id:u32,event:u32,now:f64)->u32{
+            use super::background_runtime::DispatchStage as Stage;
+            let Some(job)=self.jobs.get(&id)else{return 0;};
+            let slot=super::DURABLE_FIELDS.len();
+            if !job.fields[slot].as_deref().is_some_and(present){return 0;}
+            let active=job.truth("isRunning")&&!job.truth("isPaused")&&!job.truth("isStopped");
+            let queued=!job.queue.is_empty();
+            // Validation reports observed facts; rollover state is native-owned.
+            let event=if event==6&&job.truth("rolloverInProgress"){7}else{event};
+            let Some((stage,action))=job.dispatch_stage.resume(event,active,queued)else{return u32::MAX;};
+            self.jobs.get_mut(&id).unwrap().dispatch_stage=stage;
+            match action{
+                1=>return 0,2=>return 9,3=>return 7,4=>return 8,5=>return 1,6=>return 10,
+                0=>{},_=>return u32::MAX
+            }
+            let next=self.decision(id,3,0);
+            let (stage,effect)=match next{
+                0|7=>{
+                    let effect=match self.processing(id,3){1=>11,2=>12,_=>0};
+                    (Stage::Finished,effect)
+                },
+                1=>(Stage::Rollover,1),
+                2=>(Stage::CompleteCommand,2),
+                3=>(Stage::Wait,3),
+                4=>(Stage::Retry,4),
+                5=>{
+                    if !self.transaction_frame(id,21,0,now,&[]){return u32::MAX;}
+                    (Stage::Wait,3)
+                },
+                6=>(Stage::Recover,5),
+                8=>(Stage::ValidateIdle,6),
+                9=>(Stage::ValidateSend,6),
+                _=>return u32::MAX
+            };
+            self.jobs.get_mut(&id).unwrap().dispatch_stage=stage;
+            effect
         }
         fn rollover_decision(&self,id:u32,stage:u32,observed:u32)->u32{
             let Some(j)=self.jobs.get(&id)else{return 0;};
@@ -1867,6 +1910,10 @@ mod live_state {
     #[no_mangle]
     pub extern "C" fn cpo_live_processing(id:u32,op:u32)->u32{
         STORE.with(|s|s.borrow_mut().processing(id,op))
+    }
+    #[no_mangle]
+    pub extern "C" fn cpo_live_dispatch_effect(id:u32,event:u32,now:f64)->u32{
+        STORE.with(|s|s.borrow_mut().dispatch_effect(id,event,now))
     }
     #[no_mangle]
     pub extern "C" fn cpo_live_target(id:u32,now:f64)->u32{STORE.with(|s|s.borrow_mut().target_decision(id,now))}

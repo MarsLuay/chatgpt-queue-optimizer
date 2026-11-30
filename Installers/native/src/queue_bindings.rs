@@ -623,6 +623,11 @@ const HOST:&str=r####"(() => {
                 if(!id||handles.get(ownerTabs.get(job))!==job)return null;
                 return read(id,NONE-3)??null;
             },
+            dispatchEffect(job,event,now=Date.now()){
+                const id=ids.get(job);
+                if(!id||handles.get(ownerTabs.get(job))!==job)return 0;
+                return native(e=>e.cpo_live_dispatch_effect(id,event,now)>>>0);
+            },
             dispatch(job){
                 const id=ids.get(job);
                 if(!id||handles.get(ownerTabs.get(job))!==job)return null;

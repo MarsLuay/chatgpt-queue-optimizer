@@ -1421,90 +1421,59 @@ function handleStopAllSequences(sendResponse) {
     sendResponse({ ok: true, stopped: 'all' });
 }
 
-function queueExecutionAction(job) {
-    const native=jobs.dispatch(job);
-    if (native == null) throw new Error('Required Rust queue dispatcher unavailable.');
-    return native;
+// Translate browser effect results into the native continuation ABI.
+function queueEffectResult(result) {
+    return result?.action==='continue'?1:result?.action==='return'?2:result?.action==='next'?3:4;
 }
 
 async function processQueue(tabId) {
-    const job = jobs.get(tabId);
-
+    const job=jobs.get(tabId);
     if(!job||jobs.processing(job,0)!==1)return;
-
     try {
-        // The native engine selects the next action from durable job state.
-        // JavaScript performs asynchronous browser and storage effects only.
-        if(!await globalThis.CpoQueueEngine?.load()) {
-            pauseJob(tabId,'Required Rust queue engine unavailable. Rebuild and reinstall the extension.',{failureClass:'non-retryable'});
+        if(!await globalThis.CpoQueueEngine?.load()){
+            if(jobs.get(tabId)===job)pauseJob(tabId,'Required Rust queue engine unavailable. Rebuild and reinstall the extension.',{failureClass:'non-retryable'});
             return;
         }
-        while (jobs.get(tabId) === job) {
-            const action = queueExecutionAction(job);
-            if (action === 0 || action === 7) break;
-            if (action === 1) {
-                const result = await handleConversationCapacityRollover(tabId, job);
-                if (result.action === 'return') return;
-                if (result.action === 'continue') continue;
-                throw new Error('Unexpected rollover result.');
+        let event=0;
+        let validation=null;
+        for(;;){
+            const effect=jobs.dispatchEffect(job,event);
+            switch(effect){
+                case 0:return;
+                case 1:event=queueEffectResult(await handleConversationCapacityRollover(tabId,job));break;
+                case 2:
+                    completeCurrentCommand(tabId,job,getTotalMessages(job),collectDeliveryDiagnostics(job,{
+                        terminalAckSource:job.terminalAckSource||'durable-recovery'
+                    }));
+                    event=1;break;
+                case 3:event=queueEffectResult(await handleProcessWaiting(tabId,job));break;
+                case 4:event=queueEffectResult(await handleProcessRetryWait(tabId,job));break;
+                case 5:handleProcessRecovered(tabId,job);event=1;break;
+                case 6:
+                    validation=await validateJobTargetConversation(tabId,job);
+                    event=validation.ok?5:validation.awaitingRollover?7:6;
+                    break;
+                case 7:event=queueEffectResult(await handleProcessWaitForIdle(tabId,job));break;
+                case 8:event=queueEffectResult(await handleProcessSending(tabId,job));break;
+                case 9:await sleep(Number(QUEUE_WAIT_POLICY.interCommandDelayMs)||0);event=1;break;
+                case 10:
+                    logQueueEvent(tabId,'error',validation.reason,{phase:'pre-send-validation',mismatch:true});
+                    pauseJob(tabId,validation.reason,{phase:'pre-send-validation',mismatch:true});
+                    return;
+                case 11:
+                    jobs.delete(tabId);
+                    updateRunningJobsStorage({force:true});
+                    return;
+                case 12:
+                    logQueueEvent(tabId,'success','Queue completed.',{
+                        completedCount:job.completedCount||0,totalMessages:getTotalMessages(job)
+                    });
+                    jobs.delete(tabId);
+                    updateRunningJobsStorage({force:true});
+                    recordCompletedRun(tabId);
+                    return;
+                default:throw new Error('Invalid native queue effect or continuation.');
             }
-            if (action === 2) {
-                completeCurrentCommand(tabId, job, getTotalMessages(job), collectDeliveryDiagnostics(job, {
-                    terminalAckSource: job.terminalAckSource || 'durable-recovery'
-                }));
-                if (job.queue.length > 0) await sleep(Number(QUEUE_WAIT_POLICY.interCommandDelayMs) || 0);
-                continue;
-            }
-            if (action === 3 || action === 4 || action === 5) {
-                if(action===5)jobs.transaction(job,21);
-                const result = action === 4 ? await handleProcessRetryWait(tabId, job) :
-                    await handleProcessWaiting(tabId, job);
-                if (result.action === 'return') return;
-                if (result.action === 'continue') continue;
-                throw new Error('Unexpected response or retry result.');
-            }
-            if (action === 6) {
-                handleProcessRecovered(tabId, job);
-                continue;
-            }
-            if (action !== 8 && action !== 9) throw new Error('Unknown queue execution action.');
-            const validation = await validateJobTargetConversation(tabId, job);
-            if(jobs.processing(job,2)!==1)return;
-            if (!validation.ok) {
-                if (validation.awaitingRollover || job.rolloverInProgress) {
-                    const rolloverResult = await handleConversationCapacityRollover(tabId, job);
-                    if (rolloverResult.action === 'return') return;
-                    if (rolloverResult.action === 'continue') continue;
-                }
-                logQueueEvent(tabId, 'error', validation.reason, { phase: 'pre-send-validation', mismatch: true });
-                pauseJob(tabId, validation.reason, { phase: 'pre-send-validation', mismatch: true });
-                return;
-            }
-            // Recheck ownership after asynchronous validation, before a send.
-            if (jobs.processing(job,2)!==1) return;
-            const result = action === 8 ? await handleProcessWaitForIdle(tabId, job) :
-                await handleProcessSending(tabId, job);
-            if (result.action === 'return') return;
-            if (result.action === 'continue' || result.action === 'next') continue;
-            throw new Error('Unexpected queue effect result.');
-        }
-
-        if (jobs.get(tabId) !== job) return;
-        const completion=jobs.processing(job,3);
-        if (completion===1) {
-            jobs.delete(tabId);
-            updateRunningJobsStorage({ force: true });
-            return;
-        }
-
-        if (completion===2) {
-            logQueueEvent(tabId, 'success', 'Queue completed.', {
-                completedCount: job.completedCount || 0,
-                totalMessages: getTotalMessages(job)
-            });
-            jobs.delete(tabId);
-            updateRunningJobsStorage({ force: true });
-            recordCompletedRun(tabId);
         }
     } catch (error) {
         if (jobs.get(tabId) !== job) return;

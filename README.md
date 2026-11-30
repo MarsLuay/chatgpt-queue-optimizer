@@ -342,3 +342,7 @@ Resource classification, canonical-turn recognition, forbidden-tag checks, assis
 ### Native media and mutation decisions (browser ABI 17)
 
 Normal media eviction now streams source attributes into Rust for protected URL and length checks, selects source masks natively, and settles restoration conflicts, journal retirement and legacy attribute recovery in Rust. The host retains only weak DOM journals and executes approved browser mutations. Mutation selectors and identity-attribute classification are native, and Rust selects composer insertion/deletion event semantics. The independent emergency JavaScript recovery path remains intentionally available when WASM cannot execute. Native compilation and live browser verification remain outstanding.
+
+### Native background effect dispatcher (queue ABI 44)
+
+The live job owns an ephemeral Rust continuation cursor for queue dispatch, terminal bookkeeping, response and retry waits, recovery, conversation validation, rollover admission, inter-command delay selection and final cleanup selection. The browser host executes requested effects and reports their outcomes; the engine validates the pending stage before admitting another effect. Existing durable fields and checkpoint formats are unchanged. Browser timers, storage, diagnostics presentation and asynchronous provider operations remain host effects. The individual wait, submission and rollover effect implementations still have JavaScript orchestration. Native compilation and live browser verification remain outstanding.

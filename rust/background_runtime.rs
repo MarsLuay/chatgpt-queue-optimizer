@@ -62,6 +62,42 @@ impl ResponseWait{
     }
 }
 
+// A queue invocation owns one outstanding effect at a time. No prompts or
+// browser objects are retained here. The cursor is retired with its job.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DispatchStage {
+    Ready, Rollover, ValidationRollover, CompleteCommand, Wait, Retry,
+    Recover, ValidateIdle, ValidateSend, Idle, Send, Delay, Finished,
+}
+impl DispatchStage {
+    // Browser observations: 1 continue, 2 return, 3 next, 4 unexpected;
+    // validation uses 5 valid, 6 mismatch, 7 rollover required.
+    // Result 0 requests another native dispatch; 1 exits; 2 delays;
+    // 3/4 execute idle/send; 5 rolls over; 6 pauses for mismatch.
+    pub fn resume(self,event:u32,active:bool,queued:bool)->Option<(Self,u32)>{
+        use DispatchStage::*;
+        let finish=Some((Finished,1));
+        let next=Some((Ready,0));
+        match self {
+            Ready if event==0=>next,
+            Rollover|Wait|Retry=>match event{1=>next,2=>finish,_=>None},
+            ValidationRollover=>match event{
+                1=>next,2=>finish,_=>Some((Finished,6))
+            },
+            CompleteCommand if event==1=>if queued{Some((Delay,2))}else{next},
+            Recover|Delay if event==1=>next,
+            ValidateIdle|ValidateSend=>if !active{finish}else{match event{
+                5=>if self==ValidateIdle{Some((Idle,3))}else{Some((Send,4))},
+                6=>Some((Finished,6)),
+                7=>Some((ValidationRollover,5)),
+                _=>None
+            }},
+            Idle|Send=>match event{1|3=>next,2=>finish,_=>None},
+            _=>None
+        }
+    }
+}
+
 #[derive(Default)]
 struct Grants { next:u32, active:BTreeMap<u32,Grant> }
 struct Grant{lease:u32,expiry:f64,used:bool}
