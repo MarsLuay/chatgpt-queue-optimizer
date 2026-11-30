@@ -2840,7 +2840,7 @@ mod presentation_batch {
             42=>{
                 let (mode,fields)=f.split_first()?;
                 let value=number(mode);
-                if !value.is_finite()||value.fract()!=0.0||!(0.0..=2.0).contains(&value){return None;}
+                if !value.is_finite()||value.fract()!=0.0||!(0.0..=3.0).contains(&value){return None;}
                 response_observation::execute(value as u32,fields)
             },
             39=>{ // One settings pass, preserving absent fields and defaults.

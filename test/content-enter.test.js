@@ -1492,6 +1492,38 @@ test('queue polling forwards a single generation-state snapshot to the provider'
   assert.deepEqual(result, { state, responseState: { phase: 'active' } });
 });
 
+test('queue polling prefers the native versioned browser observation snapshot', () => {
+  const { ChatGPTOptimizer } = require('../content.js');
+  const optimizer = Object.create(ChatGPTOptimizer.prototype);
+  const observation = {
+    schemaVersion: 1,
+    generation: { generating: true },
+    responseState: { phase: 'active' }
+  };
+  let calls = 0;
+  optimizer.provider = {
+    getBrowserObservationSnapshot(_document, binding) {
+      calls++;
+      assert.equal(binding.userTurnId, 'snapshot-user');
+      return observation;
+    },
+    getCommandResponseState() {
+      throw new Error('legacy response extraction should not run');
+    }
+  };
+  let result;
+  optimizer.handleMessage({
+    type: 'CHECK_GENERATION_STATE',
+    commandBinding: { userTurnId: 'snapshot-user' }
+  }, null, response => { result = response; });
+  assert.equal(calls, 1);
+  assert.deepEqual(result, {
+    state: observation.generation,
+    responseState: observation.responseState,
+    observation
+  });
+});
+
 test('optimizer refresh scans the message list only once when selecting its container', async () => {
   const { optimizer } = await setupTestEnv();
   optimizer.config.enabled = true;

@@ -641,6 +641,29 @@ test('generic provider response delegates lazy observation and complete projecti
     assert.equal(engine.responseObservation(1,[0,0,0,0,0,0,1,0,'u','a','c']).state.phase,'active');
 });
 
+test('native browser observation snapshot is decoded as one versioned record',{skip},async()=>{
+    const {instance}=await WebAssembly.instantiate(fs.readFileSync(wasmPath),{});
+    engine.install(instance.exports);
+    const snapshot=engine.responseObservation(3,[
+        1,1,1,'Deep research is searching the web','',
+        'stop-selector','stream-selector','status-selector','spinner-selector','alert-selector','retry-selector',
+        0,'u','','conv','conv','fp',0,2,
+        1,'u','','fp',0,'',
+        2,'a','','assistant-fp',16,''
+    ]);
+    assert.equal(snapshot.schemaVersion,1);
+    assert.equal(snapshot.provider,'chatgpt');
+    assert.equal(snapshot.generation.generating,true);
+    assert.equal(snapshot.generation.deepResearchActive,true);
+    assert.equal(snapshot.generation.matchedSignals.stopButton,'stop-selector');
+    assert.equal(snapshot.generation.matchedSignals.error,null);
+    assert.equal(snapshot.responseState.phase,'active');
+    assert.equal(snapshot.responseState.source,'deep-research');
+    assert.equal(snapshot.responseState.userTurnId,'u');
+    assert.equal(snapshot.responseState.assistantTurnId,'a');
+    assert.deepEqual(snapshot.turns,{latestUserTurnId:'u',latestAssistantTurnId:'a',matchedUserTurnId:'u'});
+});
+
 test('bulk queue operations commit one revision and use native dispatch',{skip},async()=>{
     const {instance}=await WebAssembly.instantiate(fs.readFileSync(wasmPath),{});
     engine.install(instance.exports);

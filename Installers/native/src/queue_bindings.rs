@@ -1204,6 +1204,38 @@ const HOST:&str=r####"(() => {
                 return {failure:Number(result[0]),deep:!!(bits&1),incomplete:!!(bits&2),
                     generating:!!(bits&4),active:!!(bits&8)};
             }
+            case 3:{
+                if(result.length!==29||result[0]!=='1')return null;
+                const providerCode=Number(result[1]),rawFlags=Number(result[2]);
+                const state=Number(result[10]),facts=Number(result[11]),errorChoice=Number(result[12]);
+                const responseFlags=Number(result[24]);
+                const compatibilityState=state&24?'error':state&32?'active':'unknown';
+                const hasTryAgainButton=!!(facts&4);
+                const errorSignal=[null,result[17]||null,result[15]||null,'conversationCapacityMarkers','assistant-error-stop',result[18]||null][errorChoice]||null;
+                const generation={
+                    generating:!!(state&1),hasActiveStopButton:!!(rawFlags&1),hasResultStreaming:!!(rawFlags&2),
+                    hasActiveToolOrResearch:!!(facts&1),deepResearchActive:!!(state&2),
+                    matchedResearchMarker:result[4]||null,researchStatusPreview:result[3]||null,
+                    hasError:!!(facts&2),hasDeliveryTimedOut:result[8]==='1',hasTryAgainButton,
+                    conversationCapacityReached:result[9]==='1',requiresNewConversation:result[9]==='1',
+                    errorSnippet:result[6],matchedError:result[5],statusUnknown:!!(state&4),compatibilityState,
+                    matchedSignals:{stopButton:result[13]||null,streaming:result[14]||null,status:result[15]||null,
+                        spinner:result[16]||null,research:result[4]?'researchMarkers:'+result[4]:null,
+                        error:errorSignal,retry:hasTryAgainButton?(result[18]||null):null,
+                        scope:'active-response',compatibility:compatibilityState}
+                };
+                const responseState={
+                    phase:result[19],source:result[20],userTurnId:result[21]||null,
+                    assistantTurnId:result[22]||null,conversationId:result[23]||null,
+                    generating:!!(responseFlags&1),deepResearchActive:!!(responseFlags&2),
+                    hasCompletedAssistant:!!(responseFlags&4)
+                };
+                if(responseFlags&8)responseState.toolTurnIncomplete=!!(responseFlags&16);
+                if(result[25])responseState.errorSignal=result[25];
+                return {schemaVersion:1,providerCode,provider:['','chatgpt','gemini','claude'][providerCode]||'unknown',
+                    rawFlags,generation,responseState,turns:{latestUserTurnId:result[26]||null,
+                    latestAssistantTurnId:result[27]||null,matchedUserTurnId:result[28]||null}};
+            }
             default:return null;
         }
     }

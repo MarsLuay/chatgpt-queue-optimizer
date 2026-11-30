@@ -306,10 +306,16 @@ const HOST:&str=r####"(() => {
         }
 
         case 9: {
+          if (this.provider && typeof this.provider.getBrowserObservationSnapshot === 'function') {
+            const observation = this.provider.getBrowserObservationSnapshot(document, message.commandBinding || {});
+            if (observation) {
+              sendResponse({ state: observation.generation, responseState: observation.responseState, observation });
+              break;
+            }
+          }
           const state = this.getGenerationState();
           let responseState = null;
           if (this.provider && typeof this.provider.getCommandResponseState === 'function') {
-            // One generation-state inspection per poll. The adapter may reuse it.
             responseState = this.provider.getCommandResponseState(document, message.commandBinding || {}, state);
           }
           sendResponse({ state, responseState });
@@ -330,6 +336,13 @@ const HOST:&str=r####"(() => {
         }
 
         case 11: {
+          if (this.provider && typeof this.provider.getBrowserObservationSnapshot === 'function') {
+            const observation = this.provider.getBrowserObservationSnapshot(document, message.commandBinding || {});
+            if (observation) {
+              sendResponse({ ok: true, responseState: observation.responseState, observation });
+              break;
+            }
+          }
           if (this.provider && typeof this.provider.getCommandResponseState === 'function') {
             const responseState = this.provider.getCommandResponseState(document, message.commandBinding || {});
             sendResponse({ ok: true, responseState });
