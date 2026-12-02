@@ -36,6 +36,7 @@ fn checked(command:&mut Command)->Result<()> {
 }
 fn build_wasm(repo:&Path, stage:&Path)->Result<()> {
     let target="wasm32-unknown-unknown";
+    let (opt,strip,debug)=wasm_profile()?;
     let lib=Command::new("rustc").args(["--print","target-libdir","--target",target]).output()?;
     if !lib.status.success(){return Err(err("Rust target discovery failed"));}
     let lib=PathBuf::from(String::from_utf8(lib.stdout)?.trim());
@@ -46,7 +47,7 @@ fn build_wasm(repo:&Path, stage:&Path)->Result<()> {
         let output=stage.join(format!("{name}.wasm"));
         checked(Command::new("rustc").current_dir(repo)
             .args(["--edition=2021","--crate-name",name,"--crate-type","cdylib","--target",target,
-                "-C","opt-level=z","-C","panic=abort","-C","strip=symbols","-C","link-arg=-zstack-size=16384"])
+                "-C",opt,"-C","panic=abort","-C",strip,"-C",debug,"-C","link-arg=-zstack-size=16384"])
             .arg(repo.join("rust").join(source)).arg("-o").arg(&output))?;
         let bytes=fs::read(&output)?;
         if !bytes.starts_with(b"\0asm\x01\0\0\0"){return Err(err("Invalid generated WASM module"));}
@@ -121,7 +122,92 @@ fn publish_path(from:&Path,to:&Path)->Result<()>{
 }
 struct Cleanup(PathBuf);
 impl Drop for Cleanup{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
+
+fn wasm_profile()->Result<(&'static str,&'static str,&'static str)>{
+    match env::var("CPO_WASM_PROFILE").as_deref(){
+        Ok("build")=>Ok(("opt-level=3","strip=symbols","debuginfo=0")),
+        Ok("dev")=>Ok(("opt-level=0","strip=none","debuginfo=1")),
+        Ok("standard")|Err(env::VarError::NotPresent)=>Ok(("opt-level=z","strip=symbols","debuginfo=0")),
+        _=>Err(err("Invalid CPO_WASM_PROFILE")),
+    }
+}
+fn generated_asset(asset:&str)->bool{
+    asset.ends_with(".wasm")||[wasm_bindings::OUTPUT,browser_api_bindings::OUTPUT,
+        history_viewer_bindings::OUTPUT,history_store_bindings::OUTPUT,queue_bindings::OUTPUT,
+        content_bindings::OUTPUT,lite_bindings::OUTPUT,popup_bindings::OUTPUT,
+        browser_bridge_bindings::OUTPUT,background_bindings::OUTPUT].contains(&asset)
+}
+fn cache_hash(paths:impl IntoIterator<Item=PathBuf>,seed:&[u8])->Result<String>{
+    use sha2::{Digest,Sha256};
+    fn add(h:&mut Sha256,path:&Path)->Result<()>{
+        let meta=fs::symlink_metadata(path)?;
+        let name=path.to_str().ok_or_else(||err("Non-UTF-8 cache input path"))?.as_bytes();
+        h.update((name.len() as u64).to_le_bytes());h.update(name);
+        if meta.is_dir(){
+            h.update(b"D");
+            let mut children=fs::read_dir(path)?.collect::<std::result::Result<Vec<_>,_>>()?;
+            children.sort_by_key(|e|e.file_name());
+            for child in children{add(h,&child.path())?;}
+        }else if meta.is_file(){
+            h.update(b"F");h.update(meta.len().to_le_bytes());
+            let mut file=fs::File::open(path)?;
+            let mut buffer=[0u8;65536];
+            loop{let count=io::Read::read(&mut file,&mut buffer)?;if count==0{break;}h.update(&buffer[..count]);}
+        }else{return Err(err("Refusing non-regular cache input"));}
+        Ok(())
+    }
+    let mut h=Sha256::new();h.update(seed);
+    for path in paths{add(&mut h,&path)?;}
+    Ok(format!("{:x}",h.finalize()))
+}
+fn package_input_hash(repo:&Path)->Result<String>{
+    let compiler=Command::new("rustc").arg("-vV").output()?;
+    if !compiler.status.success(){return Err(err("Rust compiler version discovery failed"));}
+    let profile=wasm_profile()?;
+    let mut seed=compiler.stdout;
+    seed.extend_from_slice(format!("{profile:?}").as_bytes());
+    let mut paths=vec![env::current_exe()?,repo.join("rust"),repo.join("Installers/native/src"),repo.join("Installers/native/Cargo.toml")];
+    if repo.join("Installers/native/Cargo.lock").is_file(){paths.push(repo.join("Installers/native/Cargo.lock"));}
+    paths.extend(FILES.iter().filter(|asset|!generated_asset(asset)).map(|asset|repo.join(asset)));
+    if repo.join("icons").is_dir(){paths.push(repo.join("icons"));}
+    cache_hash(paths,&seed)
+}
+fn package_output_hash(repo:&Path)->Result<String>{
+    let mut paths:Vec<PathBuf>=FILES.iter().filter(|asset|generated_asset(asset)).map(|asset|repo.join(asset)).collect();
+    paths.extend(["chrome-src","firefox-src","chatgpt-queue-optimizer-chrome-store.zip","chatgpt-queue-optimizer-firefox-store.zip"].iter().map(|name|repo.join("build").join(name)));
+    cache_hash(paths,b"optimizer-package-v1")
+}
 fn package(repo:&Path)->Result<String>{
+    let build=repo.join("build");fs::create_dir_all(&build)?;
+    let lock=build.join("optimizer-package.lock");
+    fs::create_dir(&lock).map_err(|e|err(format!("Cannot acquire package lock (remove only if no optimizer build is running): {e}")))?;
+    let _lock=Cleanup(lock);
+    let receipt=build.join("optimizer-package-cache.json");
+    let input=package_input_hash(repo)?;
+    if let Ok(raw)=fs::read(&receipt){
+        if let Ok(saved)=serde_json::from_slice::<Value>(&raw){
+            if saved["input"].as_str()==Some(input.as_str()){
+                if let Ok(output)=package_output_hash(repo){
+                    if saved["output"].as_str()==Some(output.as_str()){
+                        let manifest:Value=serde_json::from_slice(&fs::read(repo.join("manifest.json"))?)?;
+                        let version=manifest["version"].as_str().ok_or_else(||err("Missing version"))?.to_owned();
+                        println!("Package cache hit: v{version}; no WASM compilation or ZIP rebuild");
+                        return Ok(version);
+                    }
+                }
+            }
+        }
+    }
+    let version=package_uncached(repo)?;
+    if package_input_hash(repo)?!=input{return Err(err("Package sources changed during build; retry"));}
+    let output=package_output_hash(repo)?;
+    let staged=build.join(format!("optimizer-cache-{}-{}.json",std::process::id(),stamp()));
+    fs::write(&staged,serde_json::to_vec(&json!({"input":input,"output":output}))?)?;
+    publish_path(&staged,&receipt)?;
+    Ok(version)
+}
+
+fn package_uncached(repo:&Path)->Result<String>{
     let base:Value=serde_json::from_slice(&fs::read(repo.join("manifest.json"))?)?;
     let version=base["version"].as_str().filter(|s|!s.is_empty()).ok_or_else(||err("Missing version"))?.to_owned();
     let ff=firefox_manifest(&base)?;
