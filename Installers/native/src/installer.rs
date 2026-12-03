@@ -159,6 +159,8 @@ pub(super) fn run(repo:&Path,selection:&str,paths:&[Option<String>;3],opts:&Opti
     let mut available=Vec::new();
     for target in selected{
         let index=match target{"Firefox"=>0,"Chromium"=>1,_=>2};
+        // Artifact-only builds must not require or install a browser.
+        if opts.no_restart{available.push((target,index,PathBuf::new()));continue;}
         let explicit=paths[index].as_deref();
         let mut exe=browser(target,explicit)?;
         if exe.is_none()&&!opts.no_dependencies&&explicit.is_none(){
