@@ -172,10 +172,34 @@ fn package_input_hash(repo:&Path)->Result<String>{
     if repo.join("icons").is_dir(){paths.push(repo.join("icons"));}
     cache_hash(paths,&seed)
 }
+fn package_outputs()->Vec<PathBuf>{
+    let mut paths:Vec<PathBuf>=FILES.iter().filter(|asset|generated_asset(asset)).map(|asset|PathBuf::from(*asset)).collect();
+    paths.extend(["chrome-src","firefox-src","chatgpt-queue-optimizer-chrome-store.zip","chatgpt-queue-optimizer-firefox-store.zip"].iter().map(|name|Path::new("build").join(name)));
+    paths
+}
 fn package_output_hash(repo:&Path)->Result<String>{
-    let mut paths:Vec<PathBuf>=FILES.iter().filter(|asset|generated_asset(asset)).map(|asset|repo.join(asset)).collect();
-    paths.extend(["chrome-src","firefox-src","chatgpt-queue-optimizer-chrome-store.zip","chatgpt-queue-optimizer-firefox-store.zip"].iter().map(|name|repo.join("build").join(name)));
-    cache_hash(paths,b"optimizer-package-v1")
+    cache_hash(package_outputs().iter().map(|path|repo.join(path)),b"optimizer-package-v1")
+}
+fn copy_package_outputs(from:&Path,to:&Path)->Result<()>{
+    for relative in package_outputs(){
+        let src=from.join(&relative);let dest=to.join(&relative);
+        let meta=fs::symlink_metadata(&src)?;
+        fs::create_dir_all(dest.parent().ok_or_else(||err("Missing package output parent"))?)?;
+        if meta.is_dir(){copy_tree(&src,&dest)?;}
+        else if meta.is_file(){fs::copy(src,dest)?;}
+        else{return Err(err("Refusing linked package output"));}
+    }
+    Ok(())
+}
+fn package_version(repo:&Path)->Result<String>{
+    let manifest:Value=serde_json::from_slice(&fs::read(repo.join("manifest.json"))?)?;
+    Ok(manifest["version"].as_str().ok_or_else(||err("Missing version"))?.to_owned())
+}
+fn write_package_receipt(path:&Path,value:&Value)->Result<()>{
+    let staged=path.with_extension(format!("stage-{}-{}",std::process::id(),stamp()));
+    fs::write(&staged,serde_json::to_vec(value)?)?;
+    if let Err(error)=publish_path(&staged,path){let _=fs::remove_file(&staged);return Err(error);}
+    Ok(())
 }
 fn package(repo:&Path)->Result<String>{
     let build=repo.join("build");fs::create_dir_all(&build)?;
@@ -184,27 +208,64 @@ fn package(repo:&Path)->Result<String>{
     let _lock=Cleanup(lock);
     let receipt=build.join("optimizer-package-cache.json");
     let input=package_input_hash(repo)?;
-    if let Ok(raw)=fs::read(&receipt){
-        if let Ok(saved)=serde_json::from_slice::<Value>(&raw){
-            if saved["input"].as_str()==Some(input.as_str()){
-                if let Ok(output)=package_output_hash(repo){
-                    if saved["output"].as_str()==Some(output.as_str()){
-                        let manifest:Value=serde_json::from_slice(&fs::read(repo.join("manifest.json"))?)?;
-                        let version=manifest["version"].as_str().ok_or_else(||err("Missing version"))?.to_owned();
-                        println!("Package cache hit: v{version}; no WASM compilation or ZIP rebuild");
-                        return Ok(version);
-                    }
+    let profile=match wasm_profile()?.0{"opt-level=3"=>"build","opt-level=0"=>"dev",_=>"standard"};
+    let profiles=build.join("optimizer-profile-cache");fs::create_dir_all(&profiles)?;
+    let snapshot=profiles.join(profile);
+    let snapshot_receipt=snapshot.join("receipt.json");
+    let saved=fs::read(&snapshot_receipt).ok().and_then(|raw|serde_json::from_slice::<Value>(&raw).ok());
+    let active=fs::read(&receipt).ok().and_then(|raw|serde_json::from_slice::<Value>(&raw).ok());
+    if let Some(saved)=active.as_ref().filter(|saved|saved["input"].as_str()==Some(input.as_str())){
+        if let Ok(output)=package_output_hash(repo){
+            if saved["output"].as_str()==Some(output.as_str()){
+                let version=package_version(repo)?;
+                // A valid active cache from an older installer is still usable;
+                // ensure it is also retained for later profile switches.
+                if !snapshot_valid(&snapshot,&input){
+                    save_package_snapshot(repo,&profiles,&snapshot,&input,&output)?;
                 }
+                println!("Package cache hit: v{version}; no WASM compilation or ZIP rebuild");
+                return Ok(version);
             }
+        }
+    }
+    if let Some(saved)=saved.filter(|saved|saved["input"].as_str()==Some(input.as_str())){
+        if snapshot_valid(&snapshot,&input){
+            let stage=build.join(format!("profile-restore-{}-{}",std::process::id(),stamp()));
+            fs::create_dir(&stage)?;let _cleanup=Cleanup(stage.clone());
+            copy_package_outputs(&snapshot,&stage)?;
+            // Invalidate the active receipt before replacing any output.
+            if receipt.exists(){fs::remove_file(&receipt)?;}
+            for relative in package_outputs(){publish_path(&stage.join(&relative),&repo.join(&relative))?;}
+            let output=package_output_hash(repo)?;
+            if saved["active_output"].as_str()!=Some(output.as_str())||package_input_hash(repo)?!=input{
+                return Err(err("Restored package failed integrity or source validation; retry"));
+            }
+            write_package_receipt(&receipt,&json!({"input":input,"output":output}))?;
+            let version=package_version(repo)?;
+            println!("Restored cached {profile} package v{version}; no WASM compilation or ZIP rebuild");
+            return Ok(version);
         }
     }
     let version=package_uncached(repo)?;
     if package_input_hash(repo)?!=input{return Err(err("Package sources changed during build; retry"));}
     let output=package_output_hash(repo)?;
-    let staged=build.join(format!("optimizer-cache-{}-{}.json",std::process::id(),stamp()));
-    fs::write(&staged,serde_json::to_vec(&json!({"input":input,"output":output}))?)?;
-    publish_path(&staged,&receipt)?;
+    save_package_snapshot(repo,&profiles,&snapshot,&input,&output)?;
+    write_package_receipt(&receipt,&json!({"input":input,"output":output}))?;
     Ok(version)
+}
+fn snapshot_valid(snapshot:&Path,input:&str)->bool{
+    let Ok(raw)=fs::read(snapshot.join("receipt.json"))else{return false};
+    let Ok(saved)=serde_json::from_slice::<Value>(&raw)else{return false};
+    saved["input"].as_str()==Some(input)&&package_output_hash(snapshot).ok().is_some_and(|hash|saved["snapshot_output"].as_str()==Some(hash.as_str()))
+}
+fn save_package_snapshot(repo:&Path,profiles:&Path,snapshot:&Path,input:&str,output:&str)->Result<()>{
+    let stage=profiles.join(format!("stage-{}-{}",std::process::id(),stamp()));
+    fs::create_dir(&stage)?;let _cleanup=Cleanup(stage.clone());
+    copy_package_outputs(repo,&stage)?;
+    publish_path(&stage,snapshot)?;
+    let hash=package_output_hash(snapshot)?;
+    write_package_receipt(&snapshot.join("receipt.json"),&json!({"input":input,"active_output":output,"snapshot_output":hash}))?;
+    Ok(())
 }
 
 fn package_uncached(repo:&Path)->Result<String>{
