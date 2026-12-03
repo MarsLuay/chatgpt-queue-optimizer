@@ -12,13 +12,13 @@ macOS: install Rust using <https://rustup.rs/>, then run:
 open "Installers/Install ChatGPT Queue Optimizer.app"
 ```
 
-The native installer detects Chrome and Firefox, attempts missing browser dependencies through existing winget or Homebrew, builds fresh WASM and store packages, and installs locally. The Windows bootstrap can install rustup through winget; a compatible native build toolchain is required. The macOS bootstrap requires an existing Cargo installation. No Python is required.
+The native installer detects Chrome and Firefox, attempts missing browser dependencies through existing winget or Homebrew, builds or restores cached WASM and store packages, and installs locally. The Windows bootstrap can install rustup through winget; a compatible native build toolchain is required. The macOS bootstrap requires an existing Cargo installation. No Python is required.
 
 ```bash
 cargo run --release --manifest-path Installers/native/Cargo.toml -- install-auto --repo-dir .
 ```
 
-Options: `--browser Chrome|Firefox|Chromium|All`, `--chrome-path PATH`, `--firefox-path PATH`, `--chromium-path PATH`, `--skip-chrome`, `--skip-firefox`, `--no-dependencies`, `--update-repo` (fast-forward origin/main), `--no-restart` (prepare local artifacts without launching a browser), `--no-temporary-loader` (on non-Windows, use the manual Firefox debugger instead of web-ext).
+Options: `--browser Chrome|Firefox|Chromium|All`, `--chrome-path PATH`, `--firefox-path PATH`, `--chromium-path PATH`, `--skip-chrome`, `--skip-firefox`, `--no-dependencies`, `--update-repo` (fast-forward origin/main), `--no-restart` (prepare local artifacts without requiring or launching a browser), `--no-temporary-loader` (on non-Windows, use the manual Firefox debugger instead of web-ext).
 
 On Windows, native COM UI Automation installs the unpacked Chromium/Chrome extension or temporary Firefox add-on in the selected browser. It validates package identity, verifies the foreground browser and browser-owned picker, and fails closed on ambiguous controls. It does not terminate existing browser sessions or modify signature settings.
 
@@ -67,3 +67,5 @@ cargo run --release --manifest-path Installers/native/Cargo.toml -- check-secret
 ```
 
 Windows UI must additionally be verified in a live desktop session; package builds alone cannot establish browser installation parity.
+
+Package cache: verified independent standard, build and dev snapshots under `build/optimizer-profile-cache`. A profile switch restores unchanged artifacts without compiling WASM or recreating ZIP archives. Cache input includes actual Rust/extension sources, compiler identity, installer executable and profile; missing or changed outputs invalidate the active receipt. The stable browser-facing artifact path remains shared.
