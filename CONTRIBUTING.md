@@ -21,8 +21,10 @@ npm install
 Build the local Rust module before loading the unpacked extension or running the WASM integration tests:
 
 ```bash
-cargo run --release --manifest-path Installers/native/Cargo.toml -- build
+Installers/native/run-helper.sh build
 ```
+
+On Windows, use `Installers/native/run-helper.bat build`.
 
 The extension loads unpacked from the repository root after this build. JavaScript does not require transpilation. Browser packages compile the Rust module automatically.
 
@@ -65,11 +67,7 @@ Do not disable correctness rules globally. If a suppression is required, keep it
 
 ### Generate and load the Firefox build
 
-The checked-in root manifest is the Chrome Manifest V3 source. Generate the Firefox-compatible source with:
-
-```bash
-cargo run --release --manifest-path Installers/native/Cargo.toml -- package
-```
+The checked-in root manifest is the Chrome Manifest V3 source. Generate the Firefox-compatible source with `Installers/native/run-helper.sh package` (Windows: `Installers/native/run-helper.bat package`).
 
 Then open `about:debugging#/runtime/this-firefox`, choose **Load Temporary Add-on**, and select `build/firefox-src/manifest.json`.
 
@@ -112,8 +110,10 @@ Document any validation you could not perform in the pull request description.
 Build upload-ready archives without launching or modifying a browser:
 
 ```bash
-cargo run --release --manifest-path Installers/native/Cargo.toml -- package
+Installers/native/run-helper.sh package
 ```
+
+On Windows, use `Installers/native/run-helper.bat package`.
 
 This produces:
 

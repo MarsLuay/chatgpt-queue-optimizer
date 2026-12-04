@@ -1,6 +1,6 @@
 # Installers
 
-The Rust CLI in `Installers/native` is the only installer and publisher implementation. Python and PowerShell installer scripts have been removed. Windows and macOS application launchers only bootstrap Cargo and invoke Rust.
+The Rust CLI in `Installers/native` is the only installer and publisher implementation. Python and PowerShell installer scripts have been removed. The `run-helper.sh` and `run-helper.bat` wrappers build only the `cpo-release` Cargo binary through `libraries/rust-build` when available, with direct Cargo fallback for standalone clones. The CLI's WASM compilation, browser packaging, and asset caches remain project-owned.
 
 ## One-click installation
 
@@ -15,8 +15,10 @@ open "Installers/Install ChatGPT Queue Optimizer.app"
 The native installer detects Chrome and Firefox, attempts missing browser dependencies through existing winget or Homebrew, builds or restores cached WASM and store packages, and installs locally. The Windows bootstrap can install rustup through winget; a compatible native build toolchain is required. The macOS bootstrap requires an existing Cargo installation. No Python is required.
 
 ```bash
-cargo run --release --manifest-path Installers/native/Cargo.toml -- install-auto --repo-dir .
+Installers/native/run-helper.sh install-auto --repo-dir .
 ```
+
+On Windows, use `Installers/native/run-helper.bat install-auto --repo-dir .`.
 
 Options: `--browser Chrome|Firefox|Chromium|All`, `--chrome-path PATH`, `--firefox-path PATH`, `--chromium-path PATH`, `--skip-chrome`, `--skip-firefox`, `--no-dependencies`, `--update-repo` (fast-forward origin/main), `--no-restart` (prepare local artifacts without requiring or launching a browser), `--no-temporary-loader` (on non-Windows, use the manual Firefox debugger instead of web-ext).
 
@@ -41,10 +43,12 @@ Use explicit browser paths with `-FirefoxPath`, `-ChromiumPath`, or `-ChromePath
 ## Build and publish
 
 ```bash
-cargo run --release --manifest-path Installers/native/Cargo.toml -- build --repo-dir .
-cargo run --release --manifest-path Installers/native/Cargo.toml -- package --repo-dir .
-cargo run --release --manifest-path Installers/native/Cargo.toml -- publish --local-only
+Installers/native/run-helper.sh build --repo-dir .
+Installers/native/run-helper.sh package --repo-dir .
+Installers/native/run-helper.sh publish --local-only
 ```
+
+On Windows, use `Installers/native/run-helper.bat` with the same arguments.
 
 The Rust package command builds Chrome Web Store and Firefox AMO archives. Publishing uses pinned web-ext 10.7.0 through npm for Mozilla's supported signing and submission workflow. No browser store upload occurs during installation.
 
@@ -53,7 +57,7 @@ Windows `upload.bat` invokes managed-publish: fast-forward main, validate the cl
 On macOS, build the native publisher once, then open its app:
 
 ```bash
-cargo run --release --manifest-path Installers/native/Cargo.toml -- install-upload-launcher
+Installers/native/run-helper.sh install-upload-launcher
 open upload.app
 ```
 
@@ -63,9 +67,13 @@ The macOS publisher runs publish for the current version without automatic Git s
 
 ```bash
 cargo test --manifest-path Installers/native/Cargo.toml
-cargo run --release --manifest-path Installers/native/Cargo.toml -- check-secrets --repo-root .
+Installers/native/run-helper.sh check-secrets --repo-root .
 ```
+
+On Windows, use `Installers/native/run-helper.bat check-secrets --repo-root .`.
 
 Windows UI must additionally be verified in a live desktop session; package builds alone cannot establish browser installation parity.
 
 Package cache: verified independent standard, build and dev snapshots under `build/optimizer-profile-cache`. A profile switch restores unchanged artifacts without compiling WASM or recreating ZIP archives. Cache input includes actual Rust/extension sources, compiler identity, installer executable and profile; missing or changed outputs invalidate the active receipt. The stable browser-facing artifact path remains shared.
+
+`run-helper` defaults to the shared RustBuild release profile; set `RUST_BUILD_PROFILE=dev` or `fast-build` to select another supported build profile. `RUST_BUILD_PROFILE=uninstall` removes only the native CLI Cargo target cache, never browser-extension state. Standalone clones support `dev`, `build`, and cache cleanup; `fast-build` requires the shared RustBuild checkout.

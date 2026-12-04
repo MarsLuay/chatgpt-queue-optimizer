@@ -13,7 +13,7 @@ if errorlevel 1 (
   echo [ERROR] Rust/Cargo was not found. Install Rust using rustup.
   goto Finish
 )
-cargo run --release --manifest-path "%REPO_ROOT%Installers\native\Cargo.toml" -- managed-publish --repo-dir "%REPO_ROOT%."
+call "%REPO_ROOT%Installers\native\run-helper.bat" managed-publish --repo-dir "%REPO_ROOT%."
 set "UPLOAD_EXIT=%ERRORLEVEL%"
 goto ShowResult
 

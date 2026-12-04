@@ -44,7 +44,7 @@ See [Installers/README.md](Installers/README.md) for installer details and gener
 
 ### Manual Chrome install
 
-1. Clone or download this repository, then run `cargo run --release --manifest-path Installers/native/Cargo.toml -- build` to generate the local Rust WASM module.
+1. Clone or download this repository, then run `Installers/native/run-helper.sh build` (Windows: `Installers/native/run-helper.bat build`) to generate the local Rust WASM module.
 2. Open `chrome://extensions`.
 3. Enable **Developer mode**.
 4. Click **Load unpacked**.
@@ -53,11 +53,7 @@ See [Installers/README.md](Installers/README.md) for installer details and gener
 
 ### Manual Firefox temporary install
 
-The repository root is the Chrome Manifest V3 source. Build the Firefox-compatible source first:
-
-```bash
-cargo run --release --manifest-path Installers/native/Cargo.toml -- package
-```
+The repository root is the Chrome Manifest V3 source. Build the Firefox-compatible source first with `Installers/native/run-helper.sh package` (Windows: `Installers/native/run-helper.bat package`).
 
 Then:
 
@@ -169,8 +165,10 @@ The Windows launcher bootstraps Rust through winget if needed. The native instal
 Build upload-ready archives without installing or launching a browser:
 
 ```bash
-cargo run --release --manifest-path Installers/native/Cargo.toml -- package
+Installers/native/run-helper.sh package
 ```
+
+On Windows, use `Installers/native/run-helper.bat package`.
 
 Outputs:
 
@@ -187,7 +185,7 @@ On Windows, run `upload.bat` from a **clean `main` checkout**. It now automates 
 
 On Windows, the `upload.bat` console now stays open after success or failure until you press a key. On failure it prints the exit code and contents of `build/logs/upload.log` when available; the original error output remains visible above.
 
-On macOS, build the native publisher once with `cargo run --release --manifest-path Installers/native/Cargo.toml -- install-upload-launcher`, then run `open upload.app`. The generated Mach-O executable is not tracked and the launcher retains package-and-submit behavior without Git synchronization/version bump. Both platforms launch a separate Firefox test profile and submit to the existing AMO listing without waiting for Mozilla review approval. The public listing continues serving its approved version until Mozilla approves the new one.
+On macOS, build the native publisher once with `Installers/native/run-helper.sh install-upload-launcher`, then run `open upload.app`. The generated Mach-O executable is not tracked and the launcher retains package-and-submit behavior without Git synchronization/version bump. Both platforms launch a separate Firefox test profile and submit to the existing AMO listing without waiting for Mozilla review approval. The public listing continues serving its approved version until Mozilla approves the new one.
 
 The launcher asks for an AMO API key and a hidden API secret (not your AMO account password). Create those credentials at [AMO API credentials](https://addons.mozilla.org/developers/addon/api/key/). They are passed to the submission process without being saved to the repository. Alternatively, set `WEB_EXT_API_KEY` and `WEB_EXT_API_SECRET` in the local environment.
 
@@ -196,8 +194,10 @@ The local test runs in a separate temporary Firefox profile, does not change you
 To launch only the local test without an AMO submission, run:
 
 ```bash
-cargo run --release --manifest-path Installers/native/Cargo.toml -- publish --local-only
+Installers/native/run-helper.sh publish --local-only
 ```
+
+On Windows, use `Installers/native/run-helper.bat publish --local-only`.
 
 ### Local signing keys
 
@@ -236,7 +236,7 @@ Contributor setup and validation steps are documented in [CONTRIBUTING.md](CONTR
 
 Queue ABI 6 supplies shared optimizer/queue settings validation, popup status precedence and remaining-message aggregation, log redaction classification, truncation bounds, retention and duplicate suppression. History ABI 3 supplies reader control state, page movement and capture-batch/completion decisions. Browser DOM rendering, async API callbacks and compatibility paths remain JavaScript.
 
-The Rust CLI in `Installers/native` owns production WASM compilation, browser package assembly, MV2 manifest conversion, ZIP output, local installer coordination and managed Windows Firefox publishing. Run `cargo run --release --manifest-path Installers/native/Cargo.toml -- package --repo-dir .` for packages; `install locally.bat` invokes the native installer coordinator and `upload.bat` invokes managed publishing. Rust/Cargo is required; the native CLI resolves its Cargo dependencies on the first build. The native publisher requires explicit invocation, validates a clean main checkout, runs preflight checks, bumps the patch version, uses web-ext to submit, and commits/pushes the release version after confirmed submission. It reads AMO credentials from the environment or hidden console prompts. The native Rust Windows UI Automation backend replaces the older PowerShell/Python installation paths. Live browser UI behavior still requires platform testing.
+The Rust CLI in `Installers/native` owns production WASM compilation, browser package assembly, MV2 manifest conversion, ZIP output, local installer coordination and managed Windows Firefox publishing. Run `Installers/native/run-helper.sh package --repo-dir .` (Windows: `Installers/native/run-helper.bat package --repo-dir .`) for packages; `install locally.bat` invokes the native installer coordinator and `upload.bat` invokes managed publishing. The wrappers delegate the `cpo-release` Cargo build to shared RustBuild when available and retain direct Cargo fallback for standalone clones; the native CLI resolves its Cargo dependencies on the first build. The native publisher requires explicit invocation, validates a clean main checkout, runs preflight checks, bumps the patch version, uses web-ext to submit, and commits/pushes the release version after confirmed submission. It reads AMO credentials from the environment or hidden console prompts. The native Rust Windows UI Automation backend replaces the older PowerShell/Python installation paths. Live browser UI behavior still requires platform testing.
 
 ### Rust-driven extension interfaces
 
@@ -246,7 +246,7 @@ Browser ABI 5 renders popup prompt rows, saved-sequence menus, scheduled and run
 
 Browser ABI 6 implements bounded JSON and plaintext sequence parsing (including fenced JSON, named sequences, prompt arrays and line lists), literal variable replacement, and native readiness checks for asynchronous content events. The popup uses these exports instead of the former JavaScript import parser and replacement loops. Queued sends require the native dispatcher and content submission capability; the alternate injected JavaScript sender is removed. The optimizer requires both Rust modules before binding and stops/restores the conversation on failed native window application. Snapshot capture requires the native engine. Other older policy and emergency restoration branches are retained pending integration testing. Browser DOM, WebExtension API, structured-clone, timers, promises and event delivery remain thin JavaScript host operations because WebAssembly cannot directly invoke these browser objects.
 
-`install locally.bat` now launches Cargo directly. The default local installer uses `Installers/native/src/windows_ui.rs`, a native COM UI Automation backend, rather than invoking PowerShell. It validates package IDs, uses a stable dedicated Chromium development key, opens the browser's own internal extension page, identifies the browser process/window and chrome address bar, verifies a newly owned foreground file dialog, sets the exact package path, and checks the extension identity. This initial backend requires accessible Invoke/Value/Toggle patterns and English control labels; unsupported or ambiguous UI stops without a blind retry. Native Firefox installation is temporary; no browser security preferences or permanent add-on removal are performed. There is no legacy PowerShell fallback. Windows compile checks are in CI; live desktop verification is still required.
+`install locally.bat` now uses the shared native CLI build helper, with a standalone Cargo fallback. The default local installer uses `Installers/native/src/windows_ui.rs`, a native COM UI Automation backend, rather than invoking PowerShell. It validates package IDs, uses a stable dedicated Chromium development key, opens the browser's own internal extension page, identifies the browser process/window and chrome address bar, verifies a newly owned foreground file dialog, sets the exact package path, and checks the extension identity. This initial backend requires accessible Invoke/Value/Toggle patterns and English control labels; unsupported or ambiguous UI stops without a blind retry. Native Firefox installation is temporary; no browser security preferences or permanent add-on removal are performed. There is no legacy PowerShell fallback. Windows compile checks are in CI; live desktop verification is still required.
 
 The Rust CLI also exposes `build` for standalone WASM generation. All legacy Python installer and publisher implementations have been removed. Non-Windows Chrome/Chromium requires manual Load unpacked confirmation; Firefox uses an isolated temporary loader. No automatic store submission is performed during installation.
 

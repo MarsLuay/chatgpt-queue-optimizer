@@ -6,4 +6,4 @@ case "$(uname -s)" in Darwin|Linux) ;; *) printf '%s\n' 'Use install.bat on Wind
 export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
 command -v cargo >/dev/null || { printf '%s\n' 'Install Rust/Cargo from https://rustup.rs/ first.' >&2; exit 1; }
 cd "$root"
-exec cargo run --release --manifest-path "$root/Installers/native/Cargo.toml" -- install-auto --repo-dir "$root" "$@"
+exec "$root/Installers/native/run-helper.sh" install-auto --repo-dir "$root" "$@"

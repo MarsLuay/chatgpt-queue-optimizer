@@ -9,7 +9,7 @@ winget install --id Rustlang.Rustup --exact --source winget --accept-package-agr
 where cargo.exe >nul 2>nul
 if errorlevel 1 goto Missing
 :Run
-cargo run --release --manifest-path "%~dp0native\Cargo.toml" -- install-auto --repo-dir "%~dp0.." %*
+call "%~dp0native\run-helper.bat" install-auto --repo-dir "%~dp0.." %*
 exit /b %ERRORLEVEL%
 :Missing
 echo Rust/Cargo is required. Install from https://rustup.rs/ then rerun.
