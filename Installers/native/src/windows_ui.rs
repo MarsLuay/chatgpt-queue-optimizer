@@ -118,15 +118,17 @@ extern "system"{
     fn RegGetValueW(key:isize,subkey:*const u16,value:*const u16,flags:u32,kind:*mut u32,data:*mut core::ffi::c_void,size:*mut u32)->i32;
     fn OpenProcessToken(process:*mut core::ffi::c_void,access:u32,token:*mut *mut core::ffi::c_void)->i32;
     fn GetTokenInformation(token:*mut core::ffi::c_void,class:u32,info:*mut core::ffi::c_void,size:u32,needed:*mut u32)->i32;
+    fn ConvertSidToStringSidW(sid:*const core::ffi::c_void,text:*mut *mut u16)->i32;
     fn DuplicateTokenEx(token:*mut core::ffi::c_void,access:u32,attributes:*mut core::ffi::c_void,level:u32,kind:u32,duplicate:*mut *mut core::ffi::c_void)->i32;
     fn CreateProcessWithTokenW(token:*mut core::ffi::c_void,logon:u32,application:*const u16,command:*mut u16,flags:u32,environment:*mut core::ffi::c_void,directory:*const u16,startup:*mut StartupInfo,info:*mut ProcessInfo)->i32;
 }
 #[link(name="kernel32")]
-extern "system"{fn GetCurrentProcess()->*mut core::ffi::c_void;}
+extern "system"{fn GetCurrentProcess()->*mut core::ffi::c_void;fn LocalFree(memory:*mut core::ffi::c_void)->*mut core::ffi::c_void;}
 #[link(name="user32")]
 extern "system"{fn GetShellWindow()->isize;}
 #[link(name="userenv")]
 extern "system"{
+    fn GetUserProfileDirectoryW(token:*mut core::ffi::c_void,path:*mut u16,size:*mut u32)->i32;
     fn CreateEnvironmentBlock(environment:*mut *mut core::ffi::c_void,token:*mut core::ffi::c_void,inherit:i32)->i32;
     fn DestroyEnvironmentBlock(environment:*mut core::ffi::c_void)->i32;
 }
@@ -152,6 +154,46 @@ fn elevated(token:&OwnedHandle)->Result<bool>{
     let mut value=0u32;let mut needed=0;
     if unsafe{GetTokenInformation(token.0,20,(&mut value as *mut u32).cast(),4,&mut needed)}==0{return Err(std::io::Error::last_os_error().into());}
     Ok(value!=0)
+}
+// The shell token identifies the actual interactive account even when
+// credentials for a different administrator were used to elevate setup.
+fn desktop_token()->Result<OwnedHandle>{
+    let shell=unsafe{GetShellWindow()};
+    let mut pid=0;
+    if shell==0||unsafe{window_pid(shell,&mut pid)}==0||pid==0{
+        return Err(err("No interactive desktop shell; rerun Queue Optimizer from a normal user terminal"));
+    }
+    let process=OwnedHandle(unsafe{OpenProcess(0x1000,0,pid)});
+    if process.0.is_null(){return Err(std::io::Error::last_os_error().into());}
+    let limited=token(process.0,0x000a)?;
+    if elevated(&limited)?{return Err(err("Interactive desktop shell is elevated; use a normal user terminal"));}
+    Ok(limited)
+}
+fn token_sid(token:&OwnedHandle)->Option<String>{
+    let mut needed=0u32;
+    unsafe{GetTokenInformation(token.0,1,std::ptr::null_mut(),0,&mut needed);}
+    if needed<std::mem::size_of::<usize>() as u32||needed>65536{return None;}
+    let mut storage=vec![0usize;(needed as usize+std::mem::size_of::<usize>()-1)/std::mem::size_of::<usize>()];
+    if unsafe{GetTokenInformation(token.0,1,storage.as_mut_ptr().cast(),needed,&mut needed)}==0{return None;}
+    let sid=storage[0] as *const core::ffi::c_void;
+    if sid.is_null(){return None;}
+    let mut raw=std::ptr::null_mut();
+    if unsafe{ConvertSidToStringSidW(sid,&mut raw)}==0||raw.is_null(){return None;}
+    let mut count=0usize;
+    while count<256&&unsafe{*raw.add(count)}!=0{count+=1;}
+    let result=if count<256{String::from_utf16(unsafe{std::slice::from_raw_parts(raw,count)}).ok()}else{None};
+    unsafe{LocalFree(raw.cast());}
+    result.filter(|s|s.starts_with("S-1-")&&s.bytes().all(|b|b==b'S'||b==b'-'||b.is_ascii_digit()))
+}
+fn profile_directory(token:&OwnedHandle)->Option<PathBuf>{
+    let mut size=0u32;
+    unsafe{GetUserProfileDirectoryW(token.0,std::ptr::null_mut(),&mut size);}
+    if size==0||size>32768{return None;}
+    let mut path=vec![0u16;size as usize];
+    if unsafe{GetUserProfileDirectoryW(token.0,path.as_mut_ptr(),&mut size)}==0{return None;}
+    let end=path.iter().position(|c|*c==0)?;
+    let path=PathBuf::from(String::from_utf16(&path[..end]).ok()?);
+    path.is_absolute().then_some(path)
 }
 fn registry_value(hive:isize,key:&str,view:u32)->Option<String>{
     let key=wide(key);let mut bytes=0u32;
@@ -220,12 +262,19 @@ pub(crate) fn browser_exe(target:&str,explicit:Option<&str>)->Result<Option<Path
         "Firefox"=>&["FIREFOX.EXE","Mozilla Firefox"],
         _=>&["Chromium"],
     };
-    for hive in [0x80000001u32 as i32 as isize,0x80000002u32 as i32 as isize]{
+    let is_elevated=elevated(&token(unsafe{GetCurrentProcess()},0x0008)?)?;
+    let desktop=if is_elevated{desktop_token().ok()}else{None};
+    let mut hives=Vec::new();
+    if is_elevated{
+        if let Some(sid)=desktop.as_ref().and_then(token_sid){hives.push((0x80000003u32 as i32 as isize,format!("{sid}\\")));}
+    }else{hives.push((0x80000001u32 as i32 as isize,String::new()));}
+    hives.push((0x80000002u32 as i32 as isize,String::new()));
+    for (hive,prefix) in hives{
         for view in [0x00010000,0x00020000,0]{
-            let key=format!(r"Software\Microsoft\Windows\CurrentVersion\App Paths\{executable}");
+            let key=format!(r"{prefix}Software\Microsoft\Windows\CurrentVersion\App Paths\{executable}");
             if let Some(p)=registry_value(hive,&key,view).as_deref().and_then(registered_path).and_then(|p|candidate(target,p)){return Ok(Some(p));}
             for name in registered{
-                let key=format!(r"Software\Clients\StartMenuInternet\{name}\shell\open\command");
+                let key=format!(r"{prefix}Software\Clients\StartMenuInternet\{name}\shell\open\command");
                 if let Some(p)=registry_value(hive,&key,view).as_deref().and_then(registered_path).and_then(|p|candidate(target,p)){return Ok(Some(p));}
             }
         }
@@ -235,12 +284,17 @@ pub(crate) fn browser_exe(target:&str,explicit:Option<&str>)->Result<Option<Path
         "Chrome"=>&["Google/Chrome/Application/chrome.exe","Google/Chrome Beta/Application/chrome.exe","Google/Chrome Dev/Application/chrome.exe","Google/Chrome SxS/Application/chrome.exe"],
         _=>&["Chromium/Application/chromium.exe","Chromium/Application/chrome.exe"],
     };
-    for var in ["LOCALAPPDATA","ProgramW6432","ProgramFiles","ProgramFiles(x86)"]{
-        if let Some(base)=env::var_os(var){
-            for folder in folders{for root in [PathBuf::from(&base),PathBuf::from(&base).join("Programs")]{
-                if let Some(p)=candidate(target,root.join(folder)){return Ok(Some(p));}
-            }}
-        }
+    let mut roots=Vec::new();
+    if is_elevated{
+        if let Some(profile)=desktop.as_ref().and_then(profile_directory){roots.push(profile.join("AppData/Local"));}
+    }else if let Some(base)=env::var_os("LOCALAPPDATA"){roots.push(PathBuf::from(base));}
+    for var in ["ProgramW6432","ProgramFiles","ProgramFiles(x86)"]{
+        if let Some(base)=env::var_os(var){roots.push(PathBuf::from(base));}
+    }
+    for base in roots{
+        for folder in folders{for root in [base.clone(),base.join("Programs")]{
+            if let Some(p)=candidate(target,root.join(folder)){return Ok(Some(p));}
+        }}
     }
     for dir in env::split_paths(&env::var_os("PATH").unwrap_or_default()){
         if let Some(p)=candidate(target,dir.join(executable)){return Ok(Some(p));}
@@ -253,15 +307,7 @@ pub(crate) fn browser_exe(target:&str,explicit:Option<&str>)->Result<Option<Path
 fn launch_browser(exe:&Path,args:&[&str])->Result<()>{
     let current=token(unsafe{GetCurrentProcess()},0x0008)?;
     if !elevated(&current)?{Command::new(exe).args(args).spawn()?;return Ok(());}
-    let shell=unsafe{GetShellWindow()};
-    let mut pid=0;
-    if shell==0||unsafe{window_pid(shell,&mut pid)}==0||pid==0{
-        return Err(err("No interactive desktop shell; rerun Queue Optimizer from a normal user terminal"));
-    }
-    let process=OwnedHandle(unsafe{OpenProcess(0x1000,0,pid)});
-    if process.0.is_null(){return Err(std::io::Error::last_os_error().into());}
-    let limited=token(process.0,0x000a)?;
-    if elevated(&limited)?{return Err(err("Interactive desktop shell is elevated; use a normal user terminal"));}
+    let limited=desktop_token()?;
     let mut primary=OwnedHandle(std::ptr::null_mut());
     if unsafe{DuplicateTokenEx(limited.0,0x018b,std::ptr::null_mut(),2,1,&mut primary.0)}==0{return Err(std::io::Error::last_os_error().into());}
     if elevated(&primary)?{return Err(err("Refusing elevated browser token"));}
@@ -394,3 +440,22 @@ pub fn install(repo:&Path,target:&str,explicit:Option<&str>)->Result<i32>{
     println!("Verified installed extension ID {id}");Ok(0)
 }
 fn card_exists(u:&IUIAutomation,w:&IUIAutomationElement,id:&str,firefox:bool)->Result<bool>{Ok(card(u,w,id,firefox)?.is_some())}
+
+
+#[cfg(test)]
+mod discovery_tests{
+    use super::*;
+    #[test]
+    fn registered_command_returns_only_quoted_executable(){
+        let path=registered_path(r#""D:\Google\Chrome\Application\chrome.exe" --ignored"#).unwrap();
+        assert_eq!(path,PathBuf::from(r"D:\Google\Chrome\Application\chrome.exe"));
+        assert!(registered_path("\"unterminated").is_none());
+    }
+    #[test]
+    fn browser_names_are_target_specific(){
+        assert!(expected_name("Chrome",Path::new(r"D:\Chrome\CHROME.EXE")));
+        assert!(!expected_name("Chrome",Path::new(r"D:\Chromium\chromium.exe")));
+        assert!(!expected_name("Firefox",Path::new(r"D:\Chrome\chrome.exe")));
+        assert!(candidate("Chrome",PathBuf::from("chrome.exe")).is_none());
+    }
+}
