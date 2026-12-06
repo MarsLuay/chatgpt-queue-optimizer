@@ -110,30 +110,179 @@ fn assert_page(u:&IUIAutomation,w:&IUIAutomationElement,exe:&Path,firefox:bool)-
 fn named(u:&IUIAutomation,w:&IUIAutomationElement,names:&[&str])->Result<Option<IUIAutomationElement>>{
     unique(nodes(u,w,TreeScope_Descendants)?.into_iter().filter(|e|control(e,UIA_ButtonControlTypeId)&&visible(e)&&enabled(e)&&names.contains(&name(e).as_str())).collect(),"named button")
 }
-fn browser_exe(u:&IUIAutomation,target:&str,explicit:Option<&str>)->Result<Option<PathBuf>>{
-    let expected=if target=="Firefox"{"firefox.exe"}else if target=="Chrome"{"chrome.exe"}else{"chromium.exe"};
-    if let Some(p)=explicit{
-        let p=PathBuf::from(p).canonicalize()?;
-        if !p.is_file()||!(p.file_name().is_some_and(|n|n.to_string_lossy().eq_ignore_ascii_case(expected))||
-            (target=="Chromium"&&p.file_name().is_some_and(|n|n.to_string_lossy().eq_ignore_ascii_case("chrome.exe")))){
-            return Err(err("Explicit browser executable does not match selected browser"));
-        }return Ok(Some(p));
+// Shared Windows discovery used by the outer installer and the UI backend.
+// Registry values are path candidates only; never execute registered commands.
+fn wide(s:&str)->Vec<u16>{s.encode_utf16().chain([0]).collect()}
+#[link(name="advapi32")]
+extern "system"{
+    fn RegGetValueW(key:isize,subkey:*const u16,value:*const u16,flags:u32,kind:*mut u32,data:*mut core::ffi::c_void,size:*mut u32)->i32;
+    fn OpenProcessToken(process:*mut core::ffi::c_void,access:u32,token:*mut *mut core::ffi::c_void)->i32;
+    fn GetTokenInformation(token:*mut core::ffi::c_void,class:u32,info:*mut core::ffi::c_void,size:u32,needed:*mut u32)->i32;
+    fn DuplicateTokenEx(token:*mut core::ffi::c_void,access:u32,attributes:*mut core::ffi::c_void,level:u32,kind:u32,duplicate:*mut *mut core::ffi::c_void)->i32;
+    fn CreateProcessWithTokenW(token:*mut core::ffi::c_void,logon:u32,application:*const u16,command:*mut u16,flags:u32,environment:*mut core::ffi::c_void,directory:*const u16,startup:*mut StartupInfo,info:*mut ProcessInfo)->i32;
+}
+#[link(name="kernel32")]
+extern "system"{fn GetCurrentProcess()->*mut core::ffi::c_void;}
+#[link(name="user32")]
+extern "system"{fn GetShellWindow()->isize;}
+#[link(name="userenv")]
+extern "system"{
+    fn CreateEnvironmentBlock(environment:*mut *mut core::ffi::c_void,token:*mut core::ffi::c_void,inherit:i32)->i32;
+    fn DestroyEnvironmentBlock(environment:*mut core::ffi::c_void)->i32;
+}
+type Handle=*mut core::ffi::c_void;
+struct OwnedHandle(Handle);
+impl Drop for OwnedHandle{fn drop(&mut self){if !self.0.is_null(){unsafe{CloseHandle(self.0);}}}}
+struct Environment(Handle);
+impl Drop for Environment{fn drop(&mut self){if !self.0.is_null(){unsafe{DestroyEnvironmentBlock(self.0);}}}}
+#[repr(C)]
+struct StartupInfo{
+    cb:u32,reserved:*mut u16,desktop:*mut u16,title:*mut u16,x:u32,y:u32,x_size:u32,y_size:u32,
+    x_chars:u32,y_chars:u32,fill:u32,flags:u32,show:u16,reserved_size:u16,reserved_bytes:*mut u8,
+    stdin:Handle,stdout:Handle,stderr:Handle,
+}
+#[repr(C)]
+struct ProcessInfo{process:Handle,thread:Handle,pid:u32,tid:u32}
+fn token(process:Handle,access:u32)->Result<OwnedHandle>{
+    let mut token=OwnedHandle(std::ptr::null_mut());
+    if unsafe{OpenProcessToken(process,access,&mut token.0)}==0{return Err(std::io::Error::last_os_error().into());}
+    Ok(token)
+}
+fn elevated(token:&OwnedHandle)->Result<bool>{
+    let mut value=0u32;let mut needed=0;
+    if unsafe{GetTokenInformation(token.0,20,(&mut value as *mut u32).cast(),4,&mut needed)}==0{return Err(std::io::Error::last_os_error().into());}
+    Ok(value!=0)
+}
+fn registry_value(hive:isize,key:&str,view:u32)->Option<String>{
+    let key=wide(key);let mut bytes=0u32;
+    let flags=0x00000006|view; // REG_SZ or REG_EXPAND_SZ, expanded by Windows
+    if unsafe{RegGetValueW(hive,key.as_ptr(),std::ptr::null(),flags,std::ptr::null_mut(),std::ptr::null_mut(),&mut bytes)}!=0
+        ||bytes<2||bytes>65536||bytes%2!=0{return None;}
+    let mut data=vec![0u16;(bytes/2) as usize];
+    if unsafe{RegGetValueW(hive,key.as_ptr(),std::ptr::null(),flags,std::ptr::null_mut(),data.as_mut_ptr().cast(),&mut bytes)}!=0{return None;}
+    let n=data.iter().position(|u|*u==0)?;
+    String::from_utf16(&data[..n]).ok()
+}
+fn expected_name(target:&str,path:&Path)->bool{
+    let name=path.file_name().and_then(|s|s.to_str()).unwrap_or("");
+    match target{
+        "Firefox"=>name.eq_ignore_ascii_case("firefox.exe"),
+        "Chrome"=>name.eq_ignore_ascii_case("chrome.exe"),
+        "Chromium"=>name.eq_ignore_ascii_case("chromium.exe")||name.eq_ignore_ascii_case("chrome.exe"),
+        _=>false,
     }
-    let mut paths=Vec::new();
-    for e in nodes(u,&root(u)?,TreeScope_Children)?{
-        if let Some(p)=process_path(pid(&e)){
-            let s=p.to_string_lossy().to_lowercase();
-            let matches=if target=="Firefox"{s.ends_with("\\firefox.exe")}else if target=="Chrome"{s.contains("\\google\\")&&s.ends_with("\\chrome.exe")}else{s.contains("\\chromium\\")&&(s.ends_with("\\chrome.exe")||s.ends_with("\\chromium.exe"))};
-            if matches&&!paths.iter().any(|old:&PathBuf|same(old,&p)){paths.push(p);}
+}
+fn candidate(target:&str,p:PathBuf)->Option<PathBuf>{
+    if !p.is_absolute()||!expected_name(target,&p)||!p.is_file(){return None;}
+    let p=p.canonicalize().ok()?;
+    if !expected_name(target,&p)||!p.is_file(){return None;}
+    let text=p.to_str()?;
+    // No UNC, device paths, embedded quotes or control characters.
+    let path=text.strip_prefix(r"\\?\").unwrap_or(text);
+    if path.starts_with('\\')||path.contains('"')||path.chars().any(char::is_control){return None;}
+    let drive=path.as_bytes();
+    if drive.len()<3||!drive[0].is_ascii_alphabetic()||drive[1]!=b':'||drive[2]!=b'\\'{return None;}
+    Some(p)
+}
+fn registered_path(value:&str)->Option<PathBuf>{
+    let s=value.trim();
+    if let Some(tail)=s.strip_prefix('"'){
+        let (path,_)=tail.split_once('"')?;
+        return Some(PathBuf::from(path));
+    }
+    // An unquoted App Paths value may contain spaces. Accept the whole
+    // value only if it is a file; never guess where arguments begin.
+    let p=PathBuf::from(s);
+    p.is_file().then_some(p)
+}
+pub(crate) fn browser_exe(target:&str,explicit:Option<&str>)->Result<Option<PathBuf>>{
+    let override_key=match target{"Chrome"=>"CPO_CHROME_PATH","Chromium"=>"CPO_CHROMIUM_PATH","Firefox"=>"CPO_FIREFOX_PATH",_=>return Err(err("Unknown browser selection"))};
+    let configured=env::var_os(override_key);
+    if let Some(p)=explicit.map(PathBuf::from).or_else(||configured.map(PathBuf::from)){
+        return candidate(target,p).map(Some).ok_or_else(||err(format!("Explicit {target} executable is invalid; use an absolute local path")));
+    }
+    let mut running=Vec::new();
+    for handle in all_windows(){
+        let mut p=0;unsafe{window_pid(handle,&mut p);}
+        if let Some(path)=process_path(p).and_then(|p|candidate(target,p)){
+            let s=path.to_string_lossy().replace('/' ,"\\").to_ascii_lowercase();
+            // chrome.exe can also be Chromium. Require recognizable product
+            // directory for auto-selecting a running Chromium/Chrome process.
+            if (target=="Chrome"&&!s.contains("\\google\\"))||(target=="Chromium"&&!s.contains("\\chromium\\")){continue;}
+            if !running.iter().any(|old:&PathBuf|same(old,&path)){running.push(path);}
         }
     }
-    if paths.len()>1{return Err(err("Multiple browser installations detected; specify the executable"));}
-    if let Some(p)=paths.pop(){return Ok(Some(p));}
-    let folders=if target=="Firefox"{vec!["Mozilla Firefox/firefox.exe","Firefox Developer Edition/firefox.exe","Firefox Nightly/firefox.exe","Firefox ESR/firefox.exe"]}else if target=="Chrome"{vec!["Google/Chrome/Application/chrome.exe","Google/Chrome Beta/Application/chrome.exe"]}else{vec!["Chromium/Application/chromium.exe","Chromium/Application/chrome.exe"]};
-    for var in ["LOCALAPPDATA","ProgramFiles","ProgramFiles(x86)"]{
-        if let Some(base)=env::var_os(var){for folder in &folders{for root in [PathBuf::from(&base),PathBuf::from(&base).join("Programs")]{let p=root.join(folder);if p.is_file(){return Ok(Some(p.canonicalize()?));}}}}
-    }Ok(None)
+    if running.len()>1{return Err(err(format!("Multiple running {target} installations; specify {override_key} or an explicit executable path")));}
+    if let Some(p)=running.pop(){return Ok(Some(p));}
+    let executable=match target{"Firefox"=>"firefox.exe","Chromium"=>"chromium.exe",_=>"chrome.exe"};
+    let registered:&[&str]=match target{
+        "Chrome"=>&["Google Chrome","Google Chrome Beta","Google Chrome Dev","Google Chrome Canary"],
+        "Firefox"=>&["FIREFOX.EXE","Mozilla Firefox"],
+        _=>&["Chromium"],
+    };
+    for hive in [0x80000001u32 as i32 as isize,0x80000002u32 as i32 as isize]{
+        for view in [0x00010000,0x00020000,0]{
+            let key=format!(r"Software\Microsoft\Windows\CurrentVersion\App Paths\{executable}");
+            if let Some(p)=registry_value(hive,&key,view).as_deref().and_then(registered_path).and_then(|p|candidate(target,p)){return Ok(Some(p));}
+            for name in registered{
+                let key=format!(r"Software\Clients\StartMenuInternet\{name}\shell\open\command");
+                if let Some(p)=registry_value(hive,&key,view).as_deref().and_then(registered_path).and_then(|p|candidate(target,p)){return Ok(Some(p));}
+            }
+        }
+    }
+    let folders:&[&str]=match target{
+        "Firefox"=>&["Mozilla Firefox/firefox.exe","Firefox Developer Edition/firefox.exe","Firefox Nightly/firefox.exe","Firefox ESR/firefox.exe"],
+        "Chrome"=>&["Google/Chrome/Application/chrome.exe","Google/Chrome Beta/Application/chrome.exe","Google/Chrome Dev/Application/chrome.exe","Google/Chrome SxS/Application/chrome.exe"],
+        _=>&["Chromium/Application/chromium.exe","Chromium/Application/chrome.exe"],
+    };
+    for var in ["LOCALAPPDATA","ProgramW6432","ProgramFiles","ProgramFiles(x86)"]{
+        if let Some(base)=env::var_os(var){
+            for folder in folders{for root in [PathBuf::from(&base),PathBuf::from(&base).join("Programs")]{
+                if let Some(p)=candidate(target,root.join(folder)){return Ok(Some(p));}
+            }}
+        }
+    }
+    for dir in env::split_paths(&env::var_os("PATH").unwrap_or_default()){
+        if let Some(p)=candidate(target,dir.join(executable)){return Ok(Some(p));}
+    }
+    Ok(None)
 }
+// Launch the browser with the desktop shell's limited token when the
+// dependency installer is elevated. Never execute user-writable browser
+// paths with the administrator token, and never fall back to elevation.
+fn launch_browser(exe:&Path,args:&[&str])->Result<()>{
+    let current=token(unsafe{GetCurrentProcess()},0x0008)?;
+    if !elevated(&current)?{Command::new(exe).args(args).spawn()?;return Ok(());}
+    let shell=unsafe{GetShellWindow()};
+    let mut pid=0;
+    if shell==0||unsafe{window_pid(shell,&mut pid)}==0||pid==0{
+        return Err(err("No interactive desktop shell; rerun Queue Optimizer from a normal user terminal"));
+    }
+    let process=OwnedHandle(unsafe{OpenProcess(0x1000,0,pid)});
+    if process.0.is_null(){return Err(std::io::Error::last_os_error().into());}
+    let limited=token(process.0,0x000a)?;
+    if elevated(&limited)?{return Err(err("Interactive desktop shell is elevated; use a normal user terminal"));}
+    let mut primary=OwnedHandle(std::ptr::null_mut());
+    if unsafe{DuplicateTokenEx(limited.0,0x018b,std::ptr::null_mut(),2,1,&mut primary.0)}==0{return Err(std::io::Error::last_os_error().into());}
+    if elevated(&primary)?{return Err(err("Refusing elevated browser token"));}
+    let mut environment=Environment(std::ptr::null_mut());
+    if unsafe{CreateEnvironmentBlock(&mut environment.0,primary.0,0)}==0{return Err(std::io::Error::last_os_error().into());}
+    let text=exe.to_str().ok_or_else(||err("Invalid browser path"))?;
+    let text=text.strip_prefix(r"\\?\").unwrap_or(text);
+    let app=wide(text);
+    let mut command=wide(&format!("\"{text}\" {}",args.iter().map(|a|format!("\"{a}\"")).collect::<Vec<_>>().join(" ")));
+    let mut desktop=wide(r"winsta0\default");
+    let mut startup:StartupInfo=unsafe{std::mem::zeroed()};
+    startup.cb=std::mem::size_of::<StartupInfo>() as u32;startup.desktop=desktop.as_mut_ptr();
+    let mut info:ProcessInfo=unsafe{std::mem::zeroed()};
+    let directory=wide(Path::new(text).parent().and_then(Path::to_str).ok_or_else(||err("Invalid browser directory"))?);
+    if unsafe{CreateProcessWithTokenW(primary.0,1,app.as_ptr(),command.as_mut_ptr(),0x400,environment.0,directory.as_ptr(),&mut startup,&mut info)}==0{
+        return Err(err(format!("Could not launch browser as the limited desktop user: {}; rerun from a normal terminal",std::io::Error::last_os_error())));
+    }
+    let _process=OwnedHandle(info.process);let _thread=OwnedHandle(info.thread);
+    Ok(())
+}
+
 fn id_name(s:&str,id:&str)->bool{s==id||s==format!("ID: {id}")||s==format!("Extension ID: {id}")}
 fn card(u:&IUIAutomation,w:&IUIAutomationElement,id:&str,firefox:bool)->Result<Option<IUIAutomationElement>>{
     let all=nodes(u,w,TreeScope_Descendants)?;
@@ -204,13 +353,12 @@ fn install_picker(u:&IUIAutomation,w:&IUIAutomationElement,exe:&Path,firefox:boo
 }
 pub fn install(repo:&Path,target:&str,explicit:Option<&str>)->Result<i32>{
     let _com=Com::new()?;let u=automation()?;let firefox=target=="Firefox";
-    let Some(exe)=browser_exe(&u,target,explicit)? else{println!("{target} executable not found");return Ok(2);};
+    let Some(exe)=browser_exe(target,explicit)? else{println!("{target} executable not found in running processes, registered App Paths, installation directories or PATH; specify an explicit executable");return Ok(2);};
     let (path,id)=prepare(repo,firefox)?;
     println!("Native UIA: {} package {}",target,path.display());
-    let mut launch=Command::new(&exe);
-    if firefox{launch.args(["--new-window","about:debugging#/runtime/this-firefox"]);}
-    else{launch.args(["--new-window","--force-renderer-accessibility=complete","--enable-features=UiaProvider","chrome://extensions/"]);}
-    launch.spawn()?;
+    let args:&[&str]=if firefox{&["--new-window","about:debugging#/runtime/this-firefox"]}
+        else{&["--new-window","--force-renderer-accessibility=complete","--enable-features=UiaProvider","chrome://extensions/"]};
+    launch_browser(&exe,args)?;
     let w=wait("foreground verified internal browser page",30,||{
         let fg=unsafe{GetForegroundWindow()};
         for w in windows(&u,&exe)?{if hwnd(&w)==Some(fg)&&verified_page(&u,&w,firefox)?{return Ok(Some(w));}}
