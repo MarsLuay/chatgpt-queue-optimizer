@@ -40,6 +40,9 @@ fn path_refresh()->Result<()>{
     env::set_var("PATH",env::join_paths(dirs)?);
     Ok(())
 }
+#[cfg(windows)]
+fn browser(target:&str,explicit:Option<&str>)->Result<Option<PathBuf>>{crate::windows_ui::browser_exe(target,explicit)}
+#[cfg(not(windows))]
 fn browser(target:&str,explicit:Option<&str>)->Result<Option<PathBuf>>{
     if let Some(p)=explicit{
         let p=PathBuf::from(p).canonicalize()?;
@@ -47,20 +50,7 @@ fn browser(target:&str,explicit:Option<&str>)->Result<Option<PathBuf>>{
         return Ok(Some(p));
     }
     let mut roots=Vec::new();
-    if cfg!(windows){
-        for var in ["ProgramFiles","ProgramFiles(x86)","LOCALAPPDATA"]{
-            if let Some(base)=env::var_os(var){
-                let base=PathBuf::from(base);
-                roots.push(base.clone());roots.push(base.join("Programs"));
-            }
-        }
-        let names:&[&str]=match target{
-            "Firefox"=>&["Firefox Developer Edition/firefox.exe","Mozilla Firefox/firefox.exe","Firefox Nightly/firefox.exe","Firefox ESR/firefox.exe","firefox.exe"],
-            "Chromium"=>&["Chromium/Application/chromium.exe","Chromium/Application/chrome.exe","chromium.exe"],
-            _=>&["Google/Chrome/Application/chrome.exe","Google/Chrome Beta/Application/chrome.exe","chrome.exe"]
-        };
-        Ok(find(names,&roots))
-    }else if cfg!(target_os="macos"){
+    if cfg!(target_os="macos"){
         roots.extend([PathBuf::from("/Applications"),home().join("Applications")]);
         let names:&[&str]=match target{
             "Firefox"=>&["Firefox Developer Edition.app/Contents/MacOS/firefox","Firefox.app/Contents/MacOS/firefox"],
@@ -173,7 +163,7 @@ pub(super) fn run(repo:&Path,selection:&str,paths:&[Option<String>;3],opts:&Opti
         }
         if let Some(exe)=exe{report(&mut log,&format!("{target}: {}",exe.display()))?;available.push((target,index,exe));}
         else{
-            failures.push(format!("{target} not found"));
+            failures.push(format!("{target} not found in browser discovery; supply an explicit executable path"));
             links.push(match target{"Firefox"=>"Firefox - https://www.mozilla.org/firefox/","Chromium"=>"Chromium - https://www.chromium.org/getting-involved/download-chromium/",_=>"Chrome - https://www.google.com/chrome/"}.into());
         }
     }
@@ -189,9 +179,9 @@ pub(super) fn run(repo:&Path,selection:&str,paths:&[Option<String>;3],opts:&Opti
         }else if cfg!(windows){
             let mut cmd=Command::new(env::current_exe()?);
             cmd.arg("native-ui").arg("--repo-dir").arg(repo).args(["--browser",target]);
-            // Prefer the UI backend's own running-process discovery unless a
-            // specific executable was explicitly requested.
-            if let Some(p)=&paths[index]{cmd.arg(["--firefox-path","--chromium-path","--chrome-path"][index]).arg(p);}
+            // Use the same validated executable resolved by the shared
+            // Windows resolver rather than selecting a different browser.
+            cmd.arg(["--firefox-path","--chromium-path","--chrome-path"][index]).arg(&exe);
             logged_child(&mut cmd,&mut log).and_then(|code|if code==0{Ok(())}else{Err(err(format!("{target} UI installation exited {code}")))})
         }else if target=="Firefox"&&!opts.no_temporary_loader&&npm_path().is_some(){
             firefox_temporary(repo,&exe,&mut log)
