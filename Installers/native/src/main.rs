@@ -213,8 +213,7 @@ fn firefox_source_hash(root:&Path)->Result<String>{
             let meta=fs::symlink_metadata(&child)?;
             if meta.is_dir(){visit(root,&child,hash)?;}
             else if meta.is_file(){
-                let relative=child.strip_prefix(root)?.to_str().ok_or_else(||err("Non-UTF-8 Firefox source path"))?.replace('\\'," /");
-                let relative=relative.replace(" /","/");
+                let relative=child.strip_prefix(root)?.to_str().ok_or_else(||err("Non-UTF-8 Firefox source path"))?.replace('\\',"/");
                 hash.update((relative.len() as u64).to_le_bytes());hash.update(relative.as_bytes());
                 let bytes=if relative=="manifest.json"{
                     let mut manifest:Value=serde_json::from_slice(&fs::read(&child)?)?;
@@ -515,7 +514,10 @@ fn credentials()->Result<(String,String)>{
     read_credentials_with(key,secret,io::stdin().is_terminal(),|prompt|Ok(rpassword::prompt_password(prompt)?))
 }
 fn managed_publish(repo:&Path)->Result<()>{
-    managed_publish_with(repo,||{
+    managed_publish_versioned(repo,None)
+}
+fn managed_publish_versioned(repo:&Path,minimum_version:Option<&str>)->Result<()>{
+    managed_publish_with(repo,minimum_version,||{
         secrets::require_clean(repo)?;
         package(repo)?;
         checked(npm().current_dir(repo).args(["ci","--ignore-scripts","--no-audit","--no-fund"]))?;
@@ -529,7 +531,7 @@ fn managed_publish(repo:&Path)->Result<()>{
         Ok(())
     },credentials,|values|publish(repo,false,Some(values)))
 }
-fn managed_publish_with(repo:&Path,preflight:impl FnOnce()->Result<()>,get_credentials:impl FnOnce()->Result<(String,String)>,submit:impl FnOnce((String,String))->Result<()>)->Result<()>{
+fn managed_publish_with(repo:&Path,minimum_version:Option<&str>,preflight:impl FnOnce()->Result<()>,get_credentials:impl FnOnce()->Result<(String,String)>,submit:impl FnOnce((String,String))->Result<()>)->Result<()>{
     let top=PathBuf::from(git_output(repo,&["rev-parse","--show-toplevel"])?).canonicalize()?;
     if top!=repo||git_output(repo,&["branch","--show-current"])?!="main"{
         return Err(err("Publishing requires the intended checkout root and main branch"));
@@ -546,7 +548,11 @@ fn managed_publish_with(repo:&Path,preflight:impl FnOnce()->Result<()>,get_crede
     let original=fs::read_to_string(&path)?;
     let mut base:Value=serde_json::from_str(&original)?;
     let version=base["version"].as_str().ok_or_else(||err("Missing version"))?;
-    let next=next_patch_version(version)?;
+    let mut next=next_patch_version(version)?;
+    if let Some(minimum)=minimum_version{
+        let candidate=next_patch_version(minimum)?;
+        if version_parts(&candidate)?>version_parts(&next)?{next=candidate;}
+    }
     base["version"]=json!(next);
     fs::write(&path,serde_json::to_string_pretty(&base)?+"\n")?;
     let submission=submit(credentials);
@@ -554,8 +560,26 @@ fn managed_publish_with(repo:&Path,preflight:impl FnOnce()->Result<()>,get_crede
         eprintln!("Keeping the bumped manifest because submission may already have started. Inspect AMO and git status before retrying.");
         return Err(e);
     }
-    if clean()? !=" M manifest.json"{return Err(err("Unexpected changes after submission; refusing automatic commit"));}
-    checked(Command::new("git").current_dir(repo).args(["add","--","manifest.json"]))?;
+    let receipt_path=repo.join(".amo-release.json");
+    let receipt_written=if repo.join("build/firefox-src").is_dir(){
+        let source_hash=firefox_source_hash(&repo.join("build/firefox-src"))?;
+        fs::write(&receipt_path,serde_json::to_vec_pretty(&json!({
+            "schema":1,"source_hash":source_hash,"version":next,"channel":"listed","status":"submitted"
+        }))?)?;
+        true
+    }else{false};
+    let changed=clean()?;
+    let lines=changed.lines().collect::<Vec<_>>();
+    let valid_manifest=lines.iter().any(|line|*line==" M manifest.json");
+    let valid_receipt=!receipt_written||lines.iter().any(|line|*line=="?? .amo-release.json"||*line==" M .amo-release.json");
+    if !valid_manifest||!valid_receipt||lines.len()!=if receipt_written{2}else{1}{
+        return Err(err("Unexpected changes after submission; refusing automatic commit"));
+    }
+    if receipt_written{
+        checked(Command::new("git").current_dir(repo).args(["add","--","manifest.json",".amo-release.json"]))?;
+    }else{
+        checked(Command::new("git").current_dir(repo).args(["add","--","manifest.json"]))?;
+    }
     checked(Command::new("git").current_dir(repo).args(["commit","-m",&format!("chore(release): Firefox extension v{next}")]))?;
     checked(Command::new("git").current_dir(repo).args(["push","origin","main"]))?;
     println!("Release {next} submitted and version committed/pushed; Mozilla approval may remain pending.");
@@ -580,10 +604,13 @@ fn build_only(repo:&Path)->Result<()>{
     Ok(())
 }
 
-fn next_patch_version(version:&str)->Result<String>{
+fn version_parts(version:&str)->Result<[u32;3]>{
     let parts=version.split('.').map(str::parse::<u32>).collect::<std::result::Result<Vec<_>,_>>()?;
-    if parts.len()!=3{return Err(err("Expected three-part version"));}
-    Ok(format!("{}.{}.{}",parts[0],parts[1],parts[2].checked_add(1).ok_or_else(||err("Version overflow"))?))
+    parts.try_into().map_err(|_|err("Expected three-part version"))
+}
+fn next_patch_version(version:&str)->Result<String>{
+    let [major,minor,patch]=version_parts(version)?;
+    Ok(format!("{major}.{minor}.{}",patch.checked_add(1).ok_or_else(||err("Version overflow"))?))
 }
 
 #[cfg(target_os="macos")]
