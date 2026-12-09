@@ -113,13 +113,13 @@ fn managed_publish_never_reuses_or_regresses_amo_version(){
 #[test]
 fn failed_submission_keeps_version_without_commit(){
     let f=Fixture::new();let before=f.head();
-    assert!(managed_publish_with(&f.root,||Ok(()),||Ok(("key".into(),"secret".into())),|_|Err(err("simulated submission failure"))).is_err());
+    assert!(managed_publish_with(&f.root,None,||Ok(()),||Ok(("key".into(),"secret".into())),|_|Err(err("simulated submission failure"))).is_err());
     assert_eq!(f.version(),"1.0.8");assert_eq!(f.head(),before);assert_eq!(f.remote_head(),before);
 }
 #[test]
 fn failed_push_preserves_local_release_commit(){
     let f=Fixture::new();let before=f.head();
-    assert!(managed_publish_with(&f.root,||Ok(()),||Ok(("key".into(),"secret".into())),|_|{
+    assert!(managed_publish_with(&f.root,None,||Ok(()),||Ok(("key".into(),"secret".into())),|_|{
         fs::rename(&f.remote,f.remote.with_extension("offline"))?;Ok(())
     }).is_err());
     assert_eq!(f.version(),"1.0.8");assert_ne!(f.head(),before);
