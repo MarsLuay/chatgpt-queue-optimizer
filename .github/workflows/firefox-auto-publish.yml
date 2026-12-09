@@ -55,6 +55,7 @@ jobs:
         run: |
           cargo test --manifest-path Installers/native/Cargo.toml
           cargo run --release --manifest-path Installers/native/Cargo.toml -- package --repo-dir .
+          cargo run --release --manifest-path Installers/native/Cargo.toml -- auto-publish --repo-dir .
 
       - name: Require Mozilla Add-ons API credentials
         env:
