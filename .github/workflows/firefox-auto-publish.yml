@@ -43,6 +43,8 @@ jobs:
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: Installers/native -> target
 
       - name: Configure release commit identity
         run: |
