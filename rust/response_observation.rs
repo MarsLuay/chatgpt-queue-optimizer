@@ -1,6 +1,5 @@
 // Pure interpretation of browser observations. The host supplies DOM-derived
 // facts and text; Rust owns normalization, response binding and wait semantics.
-use super::*;
 fn flag(value:&[u16])->bool{eq(value,"1")}
 fn generation(f:&[&[u16]])->Option<Vec<Vec<u16>>>{
     if f.len()!=4{return None;}
