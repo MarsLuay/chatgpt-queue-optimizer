@@ -145,6 +145,7 @@ pub(super) fn run(repo:&Path,selection:&str,paths:&[Option<String>;3],opts:&Opti
         }
     }
     let selected=targets(selection,opts)?;
+    let firefox_selected=selected.contains(&"Firefox");
     let mut failures=Vec::new();
     let mut available=Vec::new();
     for target in selected{
@@ -173,6 +174,12 @@ pub(super) fn run(repo:&Path,selection:&str,paths:&[Option<String>;3],opts:&Opti
     }
     let code=logged_child(Command::new(env::current_exe()?).arg("package").arg("--repo-dir").arg(repo),&mut log)?;
     if code!=0{return Err(err("Packaging failed; no browser modified"));}
+    if firefox_selected&&!opts.no_restart{
+        match super::auto_publish_if_different(repo){
+            Ok(message)=>report(&mut log,&message)?,
+            Err(error)=>report(&mut log,&format!("AMO auto-publish deferred: {error}; continuing with the unsigned Firefox installation attempt."))?,
+        }
+    }
     for (target,index,exe) in available{
         let result=if opts.no_restart{
             local_artifacts::prepare(repo,target=="Firefox").and_then(|(p,id)|report(&mut log,&format!("Prepared {target}: {} (ID {id}); no browser launched",p.display())))
