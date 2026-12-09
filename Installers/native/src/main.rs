@@ -195,6 +195,71 @@ fn package_version(repo:&Path)->Result<String>{
     let manifest:Value=serde_json::from_slice(&fs::read(repo.join("manifest.json"))?)?;
     Ok(manifest["version"].as_str().ok_or_else(||err("Missing version"))?.to_owned())
 }
+
+const FIREFOX_SOURCE_RECEIPT:&str=".cpo-source.json";
+const AMO_LATEST_XPI:&str="https://addons.mozilla.org/firefox/downloads/latest/chatgpt-queue-optimizer/latest.xpi";
+
+/// Hash the packaged Firefox payload, ignoring only its release version and
+/// this receipt. This lets the signed XPI identify the exact source tree that
+/// produced it, even when AMO requires a patch-version bump.
+fn firefox_source_hash(root:&Path)->Result<String>{
+    use sha2::{Digest,Sha256};
+    fn visit(root:&Path,path:&Path,hash:&mut Sha256)->Result<()>{
+        let mut entries=fs::read_dir(path)?.collect::<std::result::Result<Vec<_>,_>>()?;
+        entries.sort_by_key(|entry|entry.file_name());
+        for entry in entries{
+            let child=entry.path();
+            if child.file_name().is_some_and(|name|name==FIREFOX_SOURCE_RECEIPT){continue;}
+            let meta=fs::symlink_metadata(&child)?;
+            if meta.is_dir(){visit(root,&child,hash)?;}
+            else if meta.is_file(){
+                let relative=child.strip_prefix(root)?.to_str().ok_or_else(||err("Non-UTF-8 Firefox source path"))?.replace('\\'," /");
+                let relative=relative.replace(" /","/");
+                hash.update((relative.len() as u64).to_le_bytes());hash.update(relative.as_bytes());
+                let bytes=if relative=="manifest.json"{
+                    let mut manifest:Value=serde_json::from_slice(&fs::read(&child)?)?;
+                    manifest["version"]=json!("0.0.0");
+                    serde_json::to_vec(&manifest)?
+                }else{fs::read(&child)?};
+                hash.update((bytes.len() as u64).to_le_bytes());hash.update(bytes);
+            }else{return Err(err("Refusing non-regular Firefox source asset"));}
+        }
+        Ok(())
+    }
+    let mut hash=Sha256::new();visit(root,root,&mut hash)?;
+    Ok(format!("{:x}",hash.finalize()))
+}
+fn write_firefox_source_receipt(root:&Path)->Result<String>{
+    let source_hash=firefox_source_hash(root)?;
+    let value=json!({"schema":1,"source_hash":source_hash});
+    fs::write(root.join(FIREFOX_SOURCE_RECEIPT),serde_json::to_vec_pretty(&value)?)?;
+    Ok(source_hash)
+}
+fn latest_signed_firefox_info(repo:&Path)->Result<(String,Option<String>)>{
+    let path=repo.join("build").join(format!("amo-latest-{}-{}.xpi",std::process::id(),stamp()));
+    let output=Command::new("curl").args(["--fail","--location","--silent","--show-error","--max-time","90","--output"])
+        .arg(&path).arg(AMO_LATEST_XPI).output()?;
+    if !output.status.success(){
+        let _=fs::remove_file(&path);
+        return Err(err(format!("Could not retrieve the latest signed AMO XPI: {}",String::from_utf8_lossy(&output.stderr).trim())));
+    }
+    let result=(||->Result<(String,Option<String>)>{
+        let mut archive=zip::ZipArchive::new(fs::File::open(&path)?)?;
+        let mut manifest_raw=String::new();
+        {let mut entry=archive.by_name("manifest.json")?;io::Read::read_to_string(&mut entry,&mut manifest_raw)?;}
+        let manifest:Value=serde_json::from_str(&manifest_raw)?;
+        let version=manifest["version"].as_str().ok_or_else(||err("Latest signed Firefox XPI has no version"))?.to_owned();
+        let source_hash=if archive.file_names().any(|name|name==FIREFOX_SOURCE_RECEIPT){
+            let mut raw=String::new();
+            {let mut entry=archive.by_name(FIREFOX_SOURCE_RECEIPT)?;io::Read::read_to_string(&mut entry,&mut raw)?;}
+            let receipt:Value=serde_json::from_str(&raw)?;
+            receipt["source_hash"].as_str().map(str::to_owned)
+        }else{None};
+        Ok((version,source_hash))
+    })();
+    let _=fs::remove_file(&path);
+    result
+}
 fn write_package_receipt(path:&Path,value:&Value)->Result<()>{
     let staged=path.with_extension(format!("stage-{}-{}",std::process::id(),stamp()));
     fs::write(&staged,serde_json::to_vec(value)?)?;
@@ -284,7 +349,7 @@ fn package_uncached(repo:&Path)->Result<String>{
             fs::copy(src,dest.join(asset))?;
         }
         if repo.join("icons").is_dir(){copy_tree(&repo.join("icons"),&dest.join("icons"))?;}
-        if name=="firefox-src"{fs::write(dest.join("manifest.json"),serde_json::to_string_pretty(&ff)?+"\n")?;}
+        if name=="firefox-src"{fs::write(dest.join("manifest.json"),serde_json::to_string_pretty(&ff)?+"\n")?;write_firefox_source_receipt(&dest)?;}
     }
     let chrome="chatgpt-queue-optimizer-chrome-store.zip";
     let firefox="chatgpt-queue-optimizer-firefox-store.zip";
