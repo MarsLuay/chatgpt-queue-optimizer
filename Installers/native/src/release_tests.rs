@@ -96,7 +96,7 @@ fn failed_preflight_never_changes_version_or_submits(){
 #[test]
 fn managed_publish_orders_validation_credentials_submission_and_commit(){
     let f=Fixture::new();let events=std::cell::RefCell::new(Vec::new());let before=f.head();
-    managed_publish_with(&f.root,||{events.borrow_mut().push("preflight");assert_eq!(f.version(),"1.0.7");Ok(())},
+    managed_publish_with(&f.root,None,||{events.borrow_mut().push("preflight");assert_eq!(f.version(),"1.0.7");Ok(())},
         ||{events.borrow_mut().push("credentials");Ok(("key".into(),"secret".into()))},
         |values|{events.borrow_mut().push("submit");assert_eq!(values,("key".into(),"secret".into()));assert_eq!(f.version(),"1.0.8");assert_eq!(f.head(),before);Ok(())}).unwrap();
     assert_eq!(*events.borrow(),vec!["preflight","credentials","submit"]);
