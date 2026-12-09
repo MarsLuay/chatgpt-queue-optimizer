@@ -520,6 +520,10 @@ fn credentials()->Result<(String,String)>{
     read_credentials_with(key,secret,io::stdin().is_terminal(),|prompt|Ok(rpassword::prompt_password(prompt)?))
 }
 pub(crate) fn auto_publish_if_different(repo:&Path)->Result<String>{
+    let profile=env::var("CPO_WASM_PROFILE").unwrap_or_else(|_|"standard".into());
+    if profile!="standard"{
+        return Ok(format!("AMO auto-publish skipped for the {profile} build profile; only canonical standard artifacts are submitted. The unsigned Firefox installation will still be attempted."));
+    }
     let key=env::var("WEB_EXT_API_KEY").unwrap_or_default();
     let secret=env::var("WEB_EXT_API_SECRET").unwrap_or_default();
     if key.trim().is_empty()||secret.trim().is_empty(){
