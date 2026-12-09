@@ -1,0 +1,69 @@
+name: Publish changed Firefox source to AMO
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - ".amo-release.json"
+      - "build/**"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Resubmit even when this source hash is already recorded
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: firefox-amo-publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Set up stable Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Configure release commit identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Require Mozilla Add-ons API credentials
+        env:
+          WEB_EXT_API_KEY: ${{ secrets.WEB_EXT_API_KEY }}
+          WEB_EXT_API_SECRET: ${{ secrets.WEB_EXT_API_SECRET }}
+        shell: bash
+        run: |
+          if [[ -z "$WEB_EXT_API_KEY" || -z "$WEB_EXT_API_SECRET" ]]; then
+            echo "::error::Add WEB_EXT_API_KEY and WEB_EXT_API_SECRET as repository Actions secrets."
+            exit 1
+          fi
+
+      - name: Compare, test, sign and submit only changed Firefox source
+        env:
+          WEB_EXT_API_KEY: ${{ secrets.WEB_EXT_API_KEY }}
+          WEB_EXT_API_SECRET: ${{ secrets.WEB_EXT_API_SECRET }}
+          CPO_SKIP_FIREFOX_TEMPORARY_TEST: "true"
+          CPO_AMO_FORCE_PUBLISH: ${{ github.event_name == 'workflow_dispatch' && inputs.force && 'true' || 'false' }}
+        run: cargo run --release --manifest-path Installers/native/Cargo.toml -- auto-publish --repo-dir .
