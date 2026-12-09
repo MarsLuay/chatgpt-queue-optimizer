@@ -49,6 +49,11 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
+      - name: Build and test the Firefox package pipeline
+        run: |
+          cargo test --manifest-path Installers/native/Cargo.toml
+          cargo run --release --manifest-path Installers/native/Cargo.toml -- package --repo-dir .
+
       - name: Require Mozilla Add-ons API credentials
         env:
           WEB_EXT_API_KEY: ${{ secrets.WEB_EXT_API_KEY }}
