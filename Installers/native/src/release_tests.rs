@@ -1,6 +1,24 @@
 use super::*;
 
 #[test]
+fn firefox_source_fingerprint_ignores_release_version_but_tracks_payload(){
+    let root=env::temp_dir().join(format!("cpo-firefox-source-{}-{}",std::process::id(),fixture_stamp()));
+    fs::create_dir_all(&root).unwrap();
+    let _cleanup=Cleanup(root.clone());
+    fs::write(root.join("manifest.json"),r#"{"manifest_version":2,"version":"1.0.7","name":"Fixture"}"#).unwrap();
+    fs::write(root.join("background.js"),"const value = 1;").unwrap();
+    let first=firefox_source_hash(&root).unwrap();
+    let manifest:Value=serde_json::from_slice(&fs::read(root.join("manifest.json")).unwrap()).unwrap();
+    let mut manifest=manifest;manifest["version"]=json!("1.0.8");
+    fs::write(root.join("manifest.json"),serde_json::to_vec(&manifest).unwrap()).unwrap();
+    assert_eq!(first,firefox_source_hash(&root).unwrap());
+    fs::write(root.join("background.js"),"const value = 2;").unwrap();
+    assert_ne!(first,firefox_source_hash(&root).unwrap());
+    let receipt=write_firefox_source_receipt(&root).unwrap();
+    let saved:Value=serde_json::from_slice(&fs::read(root.join(FIREFOX_SOURCE_RECEIPT)).unwrap()).unwrap();
+    assert_eq!(saved["source_hash"],receipt);
+}
+#[test]
 fn release_commands_and_environment_are_safe(){
     let repo=Path::new(".");
     let source=Path::new("firefox-src");
@@ -72,7 +90,7 @@ impl Fixture{
 #[test]
 fn failed_preflight_never_changes_version_or_submits(){
     let f=Fixture::new();let head=f.head();
-    assert!(managed_publish_with(&f.root,||Err(err("preflight failure")),||panic!("credentials before preflight"),|_|panic!("submission before preflight")).is_err());
+    assert!(managed_publish_with(&f.root,None,||Err(err("preflight failure")),||panic!("credentials before preflight"),|_|panic!("submission before preflight")).is_err());
     assert_eq!(f.version(),"1.0.7");assert_eq!(f.head(),head);
 }
 #[test]
@@ -83,6 +101,14 @@ fn managed_publish_orders_validation_credentials_submission_and_commit(){
         |values|{events.borrow_mut().push("submit");assert_eq!(values,("key".into(),"secret".into()));assert_eq!(f.version(),"1.0.8");assert_eq!(f.head(),before);Ok(())}).unwrap();
     assert_eq!(*events.borrow(),vec!["preflight","credentials","submit"]);
     assert_ne!(f.head(),before);assert_eq!(f.head(),f.remote_head());
+}
+#[test]
+fn managed_publish_never_reuses_or_regresses_amo_version(){
+    let f=Fixture::new();let before=f.head();
+    managed_publish_with(&f.root,Some("1.0.9"),||Ok(()),||Ok(("key".into(),"secret".into())),|_|{
+        assert_eq!(f.version(),"1.0.10");assert_eq!(f.head(),before);Ok(())
+    }).unwrap();
+    assert_eq!(f.version(),"1.0.10");
 }
 #[test]
 fn failed_submission_keeps_version_without_commit(){
