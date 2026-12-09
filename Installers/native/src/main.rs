@@ -468,22 +468,28 @@ fn publish(repo:&Path,local_only:bool,configured:Option<(String,String)>)->Resul
     let source=repo.join("build/firefox-src");let artifacts=repo.join("build/amo-artifacts");
     fs::create_dir_all(&artifacts)?;
     let logs=repo.join("build/logs");fs::create_dir_all(&logs)?;
-    let output=fs::File::create(logs.join("upload-firefox-test.log"))?;
-    let mut command=local_firefox_command(repo,&source);
-    command.stdin(Stdio::null()).stdout(Stdio::from(output.try_clone()?)).stderr(Stdio::from(output));
-    #[cfg(windows)] {use std::os::windows::process::CommandExt;command.creation_flags(0x00000200);}
     let managed=configured.is_some();
-    let mut child=command.spawn()?;fs::write(logs.join("upload-firefox-test.pid"),format!("{}\n",child.id()))?;
-    println!("Started isolated Firefox test for v{version}; see build/logs/upload-firefox-test.log.");
-    let local_failed=if managed{false}else{
-        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(20);
-        loop{
-            let output=fs::read(logs.join("upload-firefox-test.log")).unwrap_or_default();
-            let lower=String::from_utf8_lossy(&output).to_ascii_lowercase();
-            if lower.contains("installed")&&lower.contains("temporary add-on"){break false;}
-            if child.try_wait()?.is_some(){break true;}
-            if std::time::Instant::now()>=deadline{break false;}
-            std::thread::sleep(std::time::Duration::from_millis(500));
+    let skip_local_test=env::var("CPO_SKIP_FIREFOX_TEMPORARY_TEST").as_deref()==Ok("true");
+    let local_failed=if skip_local_test{
+        println!("Skipping publisher's duplicate temporary Firefox test; the installer will attempt the unsigned build separately.");
+        false
+    }else{
+        let output=fs::File::create(logs.join("upload-firefox-test.log"))?;
+        let mut command=local_firefox_command(repo,&source);
+        command.stdin(Stdio::null()).stdout(Stdio::from(output.try_clone()?)).stderr(Stdio::from(output));
+        #[cfg(windows)] {use std::os::windows::process::CommandExt;command.creation_flags(0x00000200);}
+        let mut child=command.spawn()?;fs::write(logs.join("upload-firefox-test.pid"),format!("{}\n",child.id()))?;
+        println!("Started isolated Firefox test for v{version}; see build/logs/upload-firefox-test.log.");
+        if managed{false}else{
+            let deadline=std::time::Instant::now()+std::time::Duration::from_secs(20);
+            loop{
+                let output=fs::read(logs.join("upload-firefox-test.log")).unwrap_or_default();
+                let lower=String::from_utf8_lossy(&output).to_ascii_lowercase();
+                if lower.contains("installed")&&lower.contains("temporary add-on"){break false;}
+                if child.try_wait()?.is_some(){break true;}
+                if std::time::Instant::now()>=deadline{break false;}
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
         }
     };
     if local_failed{eprintln!("Temporary Firefox test failed; see build/logs/upload-firefox-test.log.");}
