@@ -519,7 +519,7 @@ fn credentials()->Result<(String,String)>{
     }
     read_credentials_with(key,secret,io::stdin().is_terminal(),|prompt|Ok(rpassword::prompt_password(prompt)?))
 }
-pub(super) fn auto_publish_if_different(repo:&Path)->Result<String>{
+pub(crate) fn auto_publish_if_different(repo:&Path)->Result<String>{
     let key=env::var("WEB_EXT_API_KEY").unwrap_or_default();
     let secret=env::var("WEB_EXT_API_SECRET").unwrap_or_default();
     if key.trim().is_empty()||secret.trim().is_empty(){
