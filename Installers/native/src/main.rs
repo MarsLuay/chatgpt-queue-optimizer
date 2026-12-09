@@ -209,7 +209,7 @@ fn firefox_source_hash(root:&Path)->Result<String>{
         entries.sort_by_key(|entry|entry.file_name());
         for entry in entries{
             let child=entry.path();
-            if child.file_name().is_some_and(|name|name==FIREFOX_SOURCE_RECEIPT){continue;}
+            if child.file_name().and_then(|name|name.to_str())==Some(FIREFOX_SOURCE_RECEIPT){continue;}
             let meta=fs::symlink_metadata(&child)?;
             if meta.is_dir(){visit(root,&child,hash)?;}
             else if meta.is_file(){
@@ -531,7 +531,8 @@ pub(super) fn auto_publish_if_different(repo:&Path)->Result<String>{
     let force=env::var("CPO_AMO_FORCE_PUBLISH").as_deref()==Ok("true");
     let receipt_path=repo.join(".amo-release.json");
     if !force{
-        if let Ok(receipt)=fs::read(&receipt_path).and_then(|bytes|serde_json::from_slice::<Value>(&bytes).map_err(io::Error::other)){
+        let receipt=fs::read(&receipt_path).ok().and_then(|bytes|serde_json::from_slice::<Value>(&bytes).ok());
+        if let Some(receipt)=receipt{
             if receipt["source_hash"].as_str()==Some(local_hash.as_str()){
                 return Ok(format!("Firefox source {} already submitted to AMO as v{}; awaiting or retaining Mozilla approval.",&local_hash[..12],receipt["version"].as_str().unwrap_or("unknown")));
             }
