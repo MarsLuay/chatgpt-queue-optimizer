@@ -38,7 +38,7 @@ open "Installers/Install ChatGPT Queue Optimizer.app"
 
 The installers build browser-specific packages, attempt installation for Chrome and Firefox, and write diagnostics to `build/installer.log`. If something cannot be completed automatically, they also write `build/installer-help-links.txt` with the relevant setup links.
 
-Firefox release builds normally reject unsigned permanent add-ons. The installer tries the persistent path first and falls back to a temporary `web-ext` loader when needed.
+Firefox release builds reject unsigned permanent add-ons. The installer therefore uses two separate paths: it installs or opens the Mozilla-signed AMO release for normal use, and it also attempts the latest local source as a temporary development add-on. The temporary copy is removed when Firefox restarts. When `WEB_EXT_API_KEY` and `WEB_EXT_API_SECRET` are configured, the installer and the `Firefox AMO` GitHub Actions workflow compare the packaged source fingerprint with the latest signed AMO XPI and automatically submit a new listed version only when the source differs. Mozilla review and approval still control when a submitted version becomes publicly available.
 
 See [Installers/README.md](Installers/README.md) for installer details and generated artifacts.
 
