@@ -17,6 +17,10 @@ fn firefox_source_fingerprint_ignores_release_version_but_tracks_payload(){
     let receipt=write_firefox_source_receipt(&root).unwrap();
     let saved:Value=serde_json::from_slice(&fs::read(root.join(FIREFOX_SOURCE_RECEIPT)).unwrap()).unwrap();
     assert_eq!(saved["source_hash"],receipt);
+    let xpi=root.with_extension("xpi");
+    archive(&root,&xpi).unwrap();
+    let mut packaged=zip::ZipArchive::new(fs::File::open(&xpi).unwrap()).unwrap();
+    assert!(packaged.by_name(FIREFOX_SOURCE_RECEIPT).is_ok());
 }
 #[test]
 fn release_commands_and_environment_are_safe(){
