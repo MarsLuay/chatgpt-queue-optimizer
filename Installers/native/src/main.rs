@@ -513,6 +513,36 @@ fn credentials()->Result<(String,String)>{
     }
     read_credentials_with(key,secret,io::stdin().is_terminal(),|prompt|Ok(rpassword::prompt_password(prompt)?))
 }
+pub(super) fn auto_publish_if_different(repo:&Path)->Result<String>{
+    let key=env::var("WEB_EXT_API_KEY").unwrap_or_default();
+    let secret=env::var("WEB_EXT_API_SECRET").unwrap_or_default();
+    if key.trim().is_empty()||secret.trim().is_empty(){
+        return Ok("AMO auto-publish skipped: configure WEB_EXT_API_KEY and WEB_EXT_API_SECRET; unsigned Firefox installation will still be attempted.".into());
+    }
+    package(repo)?;
+    let source=repo.join("build/firefox-src");
+    let local_hash=firefox_source_hash(&source)?;
+    let force=env::var("CPO_AMO_FORCE_PUBLISH").as_deref()==Ok("true");
+    let receipt_path=repo.join(".amo-release.json");
+    if !force{
+        if let Ok(receipt)=fs::read(&receipt_path).and_then(|bytes|serde_json::from_slice::<Value>(&bytes).map_err(io::Error::other)){
+            if receipt["source_hash"].as_str()==Some(local_hash.as_str()){
+                return Ok(format!("Firefox source {} already submitted to AMO as v{}; awaiting or retaining Mozilla approval.",&local_hash[..12],receipt["version"].as_str().unwrap_or("unknown")));
+            }
+        }
+    }
+    let (signed_version,signed_hash)=latest_signed_firefox_info(repo)?;
+    if !force&&signed_hash.as_deref()==Some(local_hash.as_str()){
+        return Ok(format!("Firefox source {} already matches the latest signed AMO version v{signed_version}; no submission needed.",&local_hash[..12]));
+    }
+    println!("Firefox source differs from signed AMO v{signed_version}; submitting an updated listed version.");
+    let previous=env::var_os("CPO_SKIP_FIREFOX_TEMPORARY_TEST");
+    env::set_var("CPO_SKIP_FIREFOX_TEMPORARY_TEST","true");
+    let result=managed_publish_versioned(repo,Some(&signed_version));
+    if let Some(value)=previous{env::set_var("CPO_SKIP_FIREFOX_TEMPORARY_TEST",value);}else{env::remove_var("CPO_SKIP_FIREFOX_TEMPORARY_TEST");}
+    result?;
+    Ok(format!("Firefox source {} submitted to AMO; Mozilla approval may remain pending. The installer will still attempt the unsigned temporary build.",&local_hash[..12]))
+}
 fn managed_publish(repo:&Path)->Result<()>{
     managed_publish_versioned(repo,None)
 }
@@ -551,7 +581,9 @@ fn managed_publish_with(repo:&Path,minimum_version:Option<&str>,preflight:impl F
     let mut next=next_patch_version(version)?;
     if let Some(minimum)=minimum_version{
         let candidate=next_patch_version(minimum)?;
-        if version_parts(&candidate)?>version_parts(&next)?{next=candidate;}
+        let candidate_parts=version_parts(&candidate)?;
+        let next_parts=version_parts(&next)?;
+        if candidate_parts>next_parts{next=candidate;}
     }
     base["version"]=json!(next);
     fs::write(&path,serde_json::to_string_pretty(&base)?+"\n")?;
@@ -572,7 +604,7 @@ fn managed_publish_with(repo:&Path,minimum_version:Option<&str>,preflight:impl F
     let lines=changed.lines().collect::<Vec<_>>();
     let valid_manifest=lines.iter().any(|line|*line==" M manifest.json");
     let valid_receipt=!receipt_written||lines.iter().any(|line|*line=="?? .amo-release.json"||*line==" M .amo-release.json");
-    if !valid_manifest||!valid_receipt||lines.len()!=if receipt_written{2}else{1}{
+    if !valid_manifest||!valid_receipt||lines.len()!=(if receipt_written{2}else{1}){
         return Err(err("Unexpected changes after submission; refusing automatic commit"));
     }
     if receipt_written{
@@ -688,7 +720,7 @@ fn run()->Result<()>{
             }
             #[cfg(not(windows))]{return Err(err("Native Windows UI Automation requires Windows"));}
         },
-        "publish"=>publish(&repo,local_only,None)?, "managed-publish"=>managed_publish(&repo)?, "install-upload-launcher"=>install_upload_launcher(&repo)?,_=>return Err(err("Expected build, package, install, install-auto, native-ui, publish, managed-publish, install-upload-launcher or check-secrets"))}
+        "publish"=>publish(&repo,local_only,None)?, "managed-publish"=>managed_publish(&repo)?, "auto-publish"=>println!("{}",auto_publish_if_different(&repo)?), "install-upload-launcher"=>install_upload_launcher(&repo)?,_=>return Err(err("Expected build, package, install, install-auto, native-ui, publish, managed-publish, auto-publish, install-upload-launcher or check-secrets"))}
     Ok(())
 }
 fn main(){if let Err(error)=run(){eprintln!("[ERROR] {error}");std::process::exit(1);}}
