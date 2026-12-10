@@ -2,7 +2,7 @@
 //! and platform routing are owned by Rust. No signature or enterprise-policy
 //! overrides, no termination of arbitrary existing browser processes.
 use super::{err,Result,local_artifacts,logged_child,stamp};
-use std::{env,fs,io::Write,path::{Path,PathBuf},process::{Command,Stdio},time::{Duration,Instant}};
+use std::{env,fs,io::Write,path::{Path,PathBuf},process::Command};
 
 #[derive(Default)]
 pub(super) struct Options{
@@ -62,7 +62,6 @@ fn browser(target:&str,explicit:Option<&str>)->Result<Option<PathBuf>>{
         Ok(find(match target{"Firefox"=>&["firefox-developer-edition","firefox"],"Chromium"=>&["chromium","chromium-browser"],_=>&["google-chrome","google-chrome-stable"]},&roots))
     }
 }
-fn npm_path()->Option<PathBuf>{find(if cfg!(windows){&["npm.cmd","npm.exe"]}else{&["npm"]},&[])}
 fn dependency(package:&str,cask:bool,log:&mut fs::File)->Result<bool>{
     let mut command=if cfg!(windows){
         let Some(winget)=find(&["winget.exe"],&[])else{return Ok(false);};
@@ -96,29 +95,16 @@ fn dialog(message:&str){
 }
 #[cfg(not(target_os="macos"))]
 fn dialog(_message:&str){}
-fn firefox_temporary(repo:&Path,exe:&Path,log:&mut fs::File)->Result<()>{
-    let npm=npm_path().ok_or_else(||err("Node/npm is unavailable for Firefox temporary installation"))?;
-    let dir=repo.join("build/logs");fs::create_dir_all(&dir)?;
-    let path=dir.join(format!("firefox-web-ext-{}-{}.log",stamp(),std::process::id()));
-    let output=fs::File::create(&path)?;
-    let mut cmd=Command::new(npm);
-    cmd.current_dir(repo).args(["exec","--yes","--package=web-ext@10.7.0","--","web-ext","run","--no-config-discovery","--source-dir"]).arg(repo.join("build/firefox-src"))
-        .arg("--firefox").arg(exe).args(["--no-reload","--start-url","https://chatgpt.com/"])
-        .env_remove("WEB_EXT_API_KEY").env_remove("WEB_EXT_API_SECRET")
-        .stdin(Stdio::null()).stdout(Stdio::from(output.try_clone()?)).stderr(Stdio::from(output));
-    #[cfg(windows)]{use std::os::windows::process::CommandExt;cmd.creation_flags(0x00000200);}
-    let mut child=cmd.spawn()?;
-    let deadline=Instant::now()+Duration::from_secs(45);
-    loop{
-        let content=fs::read(&path).unwrap_or_default();
-        let lower=String::from_utf8_lossy(&content).to_ascii_lowercase();
-        if lower.contains("installed")&&lower.contains("temporary add-on"){
-            return report(log,&format!("Firefox temporary add-on confirmed in isolated profile. Log: {}",path.display()));
-        }
-        if child.try_wait()?.is_some()||Instant::now()>=deadline{
-            return Err(err(format!("Firefox temporary installation not confirmed; inspect {}",path.display())));
-        }
-        std::thread::sleep(Duration::from_millis(500));
+// Normal Firefox startup selects the installation's own profile and forwards
+// to an existing browser session. Never use web-ext run (clones a profile),
+// --keep-profile-changes (weakens daily-use preferences), -no-remote or -P.
+fn browser_page(target:&str)->(&'static str,Vec<&'static str>){
+    if target=="Firefox"{
+        let page="about:debugging#/runtime/this-firefox";
+        (page,vec!["-new-tab",page])
+    }else{
+        let page="chrome://extensions/";
+        (page,vec![page])
     }
 }
 // On platforms without Windows UIA, use the browser's own developer controls.
@@ -126,9 +112,9 @@ fn firefox_temporary(repo:&Path,exe:&Path,log:&mut fs::File)->Result<()>{
 fn manual(repo:&Path,target:&str,exe:&Path,log:&mut fs::File)->Result<()>{
     let firefox=target=="Firefox";
     let (path,id)=local_artifacts::prepare(repo,firefox)?;
-    let page=if firefox{"about:debugging#/runtime/this-firefox"}else{"chrome://extensions/"};
-    Command::new(exe).arg(page).spawn()?;
-    let message=if firefox{format!("Firefox: choose Load Temporary Add-on and select:\n{}\nExpected ID: {id}",path.display())}
+    let (_,args)=browser_page(target);
+    Command::new(exe).args(args).spawn()?;
+    let message=if firefox{format!("Firefox: in your normal browser profile, choose Load Temporary Add-on and select:\n{}\nExpected ID: {id}",path.display())}
         else{format!("{target}: enable Developer mode, choose Load unpacked (or Reload for the existing local copy), and select:\n{}\nExpected ID: {id}",path.display())};
     report(log,&message)?;dialog(&message);
     Err(err(format!("{target} requires manual confirmation; installation was not automatically verified")))
@@ -168,9 +154,8 @@ pub(super) fn run(repo:&Path,selection:&str,paths:&[Option<String>;3],opts:&Opti
             links.push(match target{"Firefox"=>"Firefox - https://www.mozilla.org/firefox/","Chromium"=>"Chromium - https://www.chromium.org/getting-involved/download-chromium/",_=>"Chrome - https://www.google.com/chrome/"}.into());
         }
     }
-    if !cfg!(windows)&&!opts.no_restart&&!opts.no_temporary_loader&&available.iter().any(|(t,_,_)|*t=="Firefox")&&npm_path().is_none(){
-        if !opts.no_dependencies{let _=dependency("node",false,&mut log);}
-        if npm_path().is_none(){links.push("Node.js/npm - https://nodejs.org/en/download".into());}
+    if opts.no_temporary_loader{
+        report(&mut log,"Legacy --no-temporary-loader accepted; normal-profile Firefox debugging is now the default on macOS and Linux.")?;
     }
     let code=logged_child(Command::new(env::current_exe()?).arg("package").arg("--repo-dir").arg(repo),&mut log)?;
     if code!=0{return Err(err("Packaging failed; no browser modified"));}
@@ -190,8 +175,6 @@ pub(super) fn run(repo:&Path,selection:&str,paths:&[Option<String>;3],opts:&Opti
             // Windows resolver rather than selecting a different browser.
             cmd.arg(["--firefox-path","--chromium-path","--chrome-path"][index]).arg(&exe);
             logged_child(&mut cmd,&mut log).and_then(|code|if code==0{Ok(())}else{Err(err(format!("{target} UI installation exited {code}")))})
-        }else if target=="Firefox"&&!opts.no_temporary_loader&&npm_path().is_some(){
-            firefox_temporary(repo,&exe,&mut log)
         }else{manual(repo,target,&exe,&mut log)};
         if let Err(e)=result{report(&mut log,&format!("Needs attention: {e}"))?;failures.push(e.to_string());}
     }
@@ -206,6 +189,12 @@ pub(super) fn run(repo:&Path,selection:&str,paths:&[Option<String>;3],opts:&Opti
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn firefox_install_opens_normal_profile_without_debug_launcher(){
+        let (page,args)=browser_page("Firefox");
+        assert_eq!(page,"about:debugging#/runtime/this-firefox");
+        assert_eq!(args,vec!["-new-tab",page]);
+        assert_eq!(browser_page("Chrome").1,vec!["chrome://extensions/"]);
+    }
     #[test]fn selection_and_skip_flags(){
         assert_eq!(targets("",&Options::default()).unwrap(),vec!["Chrome","Firefox"]);
         assert_eq!(targets("All",&Options{skip_chrome:true,..Options::default()}).unwrap(),vec!["Firefox"]);
