@@ -158,7 +158,7 @@ function run(argv) {
             thread::sleep(Duration::from_millis(200));
         }
     }
-    fn debugger_args(profile:&Path,socket:&Path)->[&std::ffi::OsStr;4]{
+    fn debugger_args<'a>(profile:&'a Path,socket:&'a Path)->[&'a std::ffi::OsStr;4]{
         [std::ffi::OsStr::new("--profile"),profile.as_os_str(),std::ffi::OsStr::new("--start-debugger-server"),socket.as_os_str()]
     }
     pub(super) fn run(exe:&Path,bundle:&Path,xpi:&Path,id:&str,mut report:impl FnMut(&str)->Result<()>)->Result<()>{
@@ -181,6 +181,12 @@ function run(argv) {
         }
         if std::env::var_os("CPO_FIREFOX_NO_RESTART").is_some(){
             return Err(err("Debugger not started; restart fallback disabled"));
+        }
+        // Do not quit while the original command is still waiting on the
+        // profile lock: it could acquire the lock during shutdown and race
+        // our controlled relaunch.
+        if remote.try_wait()?.is_none(){
+            return Err(err("Firefox debugger command is still running; restart deferred"));
         }
         if running(&bundle)?!=Some(pid)||active_profile(pid)?!=profile{
             return Err(err("Firefox session changed; refusing to restart"));
@@ -209,7 +215,15 @@ function run(argv) {
         }
         let status=Command::new("/usr/bin/open").args(["-g","-a"]).arg(&bundle)
             .arg("--args").args(debugger_args(&profile,&socket)).status()?;
-        if !status.success(){return Err(err("Could not reopen Firefox normally"));}
+        if !status.success(){
+            // The user authorized a restart, not leaving their browser shut.
+            // Best-effort normal reopening with the same existing profile.
+            if running(&bundle).is_ok_and(|v|v.is_none()){
+                let _=Command::new("/usr/bin/open").args(["-g","-a"]).arg(&bundle)
+                    .args(["--args","--profile"]).arg(&profile).status();
+            }
+            return Err(err("Could not reopen Firefox with the debugger; normal reopening attempted"));
+        }
         if !wait_socket(&socket,20){
             return Err(err("Firefox reopened but did not start its debugger; enable browser/add-on and remote debugging in Firefox if desired"));
         }
