@@ -3,6 +3,9 @@
 //! overrides, no termination of arbitrary existing browser processes.
 use super::{err,Result,local_artifacts,logged_child,stamp};
 use std::{env,fs,io::Write,path::{Path,PathBuf},process::Command};
+#[cfg(unix)]
+#[path="firefox_background.rs"]
+mod firefox_background;
 
 #[derive(Default)]
 pub(super) struct Options{
@@ -112,6 +115,40 @@ fn browser_page(target:&str)->(&'static str,Vec<&'static str>){
 fn manual(repo:&Path,target:&str,exe:&Path,log:&mut fs::File)->Result<()>{
     let firefox=target=="Firefox";
     let (path,id)=local_artifacts::prepare(repo,firefox)?;
+    #[cfg(unix)]
+    if firefox {
+        if let Some(socket)=env::var_os("CPO_FIREFOX_DEBUG_SOCKET"){
+            match firefox_background::install(&PathBuf::from(socket),&path,&id){
+                Ok(())=>return report(log,"Firefox: verified temporary add-on installed through the existing local debugger; no tab or focus change."),
+                Err(e)=>report(log,&format!("Firefox background debugger unavailable: {e}"))?,
+            }
+        }
+    }
+    #[cfg(target_os="macos")]
+    if firefox {
+        let bundle=exe.ancestors().find(|p|p.extension().is_some_and(|e|e=="app"))
+            .ok_or_else(||err("Firefox executable is not inside a macOS application bundle"))?;
+        let output=Command::new("/usr/bin/plutil").args(["-extract","CFBundleIdentifier","raw","-o","-"])
+            .arg(bundle.join("Contents/Info.plist")).output()?;
+        if !output.status.success(){return Err(err("Could not identify Firefox application bundle"));}
+        let bundle_id=String::from_utf8(output.stdout)?.trim().to_owned();
+        let automation=Command::new("/usr/bin/osascript").args(["-e",include_str!("firefox_install.applescript")])
+            .arg(&bundle_id).arg(&path).arg(&id).output();
+        let state=automation.as_ref().ok().filter(|o|o.status.success())
+            .map(|o|String::from_utf8_lossy(&o.stdout).trim().to_owned());
+        match state.as_deref(){
+            Some("installed")=>return report(log,"Firefox: verified temporary add-on loaded in the existing debugging tab."),
+            Some("background")=>{
+                // LaunchServices -g does not activate Firefox. Do not open
+                // another tab while the user is already browsing in Firefox.
+                let _=Command::new("/usr/bin/open").args(["-g","-a"]).arg(bundle)
+                    .arg(browser_page("Firefox").0).status();
+            }
+            _=>{}
+        }
+        report(log,&format!("Firefox temporary installation deferred without stealing focus. Select about:debugging#/runtime/this-firefox and rerun the installer, or choose Load Temporary Add-on and select {}. Existing explicitly configured local debugger sockets support fully background loading.",path.display()))?;
+        return Err(err("Firefox unsigned installation not verified; signed installation is independent"));
+    }
     let (_,args)=browser_page(target);
     Command::new(exe).args(args).spawn()?;
     let message=if firefox{format!("Firefox: in your normal browser profile, choose Load Temporary Add-on and select:\n{}\nExpected ID: {id}",path.display())}
@@ -183,7 +220,9 @@ pub(super) fn run(repo:&Path,selection:&str,paths:&[Option<String>;3],opts:&Opti
     let summary=if failures.is_empty(){"Native installation workflow completed".into()}else{format!("Installation needs attention:\n{}",failures.join("\n"))};
     report(&mut log,&summary)?;
     report(&mut log,&format!("Log: {}",build.join("installer.log").display()))?;
-    dialog(&summary);
+    // No modal summary when Firefox was selected on macOS: it would steal
+    // focus even when the background installer deliberately deferred.
+    if !(cfg!(target_os="macos")&&firefox_selected){dialog(&summary);}
     if failures.is_empty(){Ok(())}else{Err(err(summary))}
 }
 #[cfg(test)]
