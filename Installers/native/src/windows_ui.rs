@@ -53,7 +53,6 @@ fn wait<T>(what:&str,seconds:u64,mut probe:impl FnMut()->Result<Option<T>>)->Res
     let until=Instant::now()+Duration::from_secs(seconds);
     loop{if let Some(v)=probe()?{return Ok(v);}if Instant::now()>=until{return Err(err(format!("Timed out: {what}")));}thread::sleep(Duration::from_millis(250));}
 }
-fn root(u:&IUIAutomation)->Result<IUIAutomationElement>{Ok(unsafe{u.GetRootElement()?})}
 #[link(name="user32")]
 extern "system"{
     #[link_name="EnumWindows"] fn enum_windows(callback:unsafe extern "system" fn(isize,isize)->i32,data:isize)->i32;
