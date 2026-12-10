@@ -81,7 +81,15 @@ function run(argv) {
     for (var i=0; i<Number(apps.count); i++) {
         var app=apps.objectAtIndex(i);
         try {
-            if (ObjC.unwrap(app.bundleURL.path) === wanted) matches.push(app);
+            // Helpers can report the containing Firefox bundle URL. Only
+            // the actual foreground-capable browser application executable
+            // is eligible for profile discovery and graceful termination.
+            var bundlePath=ObjC.unwrap(app.bundleURL.URLByResolvingSymlinksInPath.path);
+            var executablePath=ObjC.unwrap(app.executableURL.URLByResolvingSymlinksInPath.path);
+            if (bundlePath === wanted &&
+                executablePath === argv[3] &&
+                Number(app.activationPolicy) === 0 &&
+                !app.terminated) matches.push(app);
         } catch (_) {}
     }
     if (matches.length > 1) return 'ambiguous';
@@ -95,16 +103,16 @@ function run(argv) {
     return pid;
 }
 "#;
-    fn app_control(bundle:&Path,operation:&str,pid:Option<u32>)->Result<String>{
+    fn app_control(bundle:&Path,exe:&Path,operation:&str,pid:Option<u32>)->Result<String>{
         let output=Command::new("/usr/bin/osascript").args(["-l","JavaScript","-e",APP_CONTROL])
-            .arg(bundle).arg(operation).arg(pid.map(|v|v.to_string()).unwrap_or_default()).output()?;
+            .arg(bundle).arg(operation).arg(pid.map(|v|v.to_string()).unwrap_or_default()).arg(exe).output()?;
         if !output.status.success(){return Err(err("Could not query or gracefully quit the selected Firefox application"));}
         Ok(String::from_utf8(output.stdout)?.trim().to_owned())
     }
-    fn running(bundle:&Path)->Result<Option<u32>>{
-        match app_control(bundle,"status",None)?.as_str(){
+    fn running(bundle:&Path,exe:&Path)->Result<Option<u32>>{
+        match app_control(bundle,exe,"status",None)?.as_str(){
             "none"=>Ok(None),
-            "ambiguous"=>Err(err("Multiple Firefox processes for the selected bundle; refusing restart")),
+            "ambiguous"=>Err(err("Multiple main Firefox applications for the selected executable; refusing ambiguous profile restart")),
             value=>Ok(Some(value.parse::<u32>().ok().filter(|p|*p>1).ok_or_else(||err("Unverified Firefox application process"))?)),
         }
     }
@@ -163,14 +171,17 @@ function run(argv) {
     }
     pub(super) fn run(exe:&Path,bundle:&Path,xpi:&Path,id:&str,mut report:impl FnMut(&str)->Result<()>)->Result<()>{
         let bundle=bundle.canonicalize()?;
-        let Some(pid)=running(&bundle)?else{return Err(err("No running Firefox session to identify; use the normal-profile UI fallback"));};
+        let exe=exe.canonicalize()?;
+        if !exe.starts_with(bundle.join("Contents/MacOS")){return Err(err("Firefox executable outside selected application bundle"));}
+        let Some(pid)=running(&bundle,&exe)?else{return Err(err("No running Firefox session to identify; use the normal-profile UI fallback"));};
         let profile=active_profile(pid)?;
+        report("Firefox: identified one main browser application and its existing profile; helper processes excluded.")?;
         let private=PrivateSocket::new()?;
         let socket=private.path();
         report("Firefox: requesting debugger startup in the current profile using a private Unix socket.")?;
         // Firefox's command-line remote handler forwards to the profile's
         // existing process. No URL, new window, no-remote or new profile.
-        let mut remote=Command::new(exe).args(debugger_args(&profile,&socket))
+        let mut remote=Command::new(&exe).args(debugger_args(&profile,&socket))
             .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
         let ready=wait_socket(&socket,8);
         let _=remote.try_wait();
@@ -188,16 +199,16 @@ function run(argv) {
         if remote.try_wait()?.is_none(){
             return Err(err("Firefox debugger command is still running; restart deferred"));
         }
-        if running(&bundle)?!=Some(pid)||active_profile(pid)?!=profile{
+        if running(&bundle,&exe)?!=Some(pid)||active_profile(pid)?!=profile{
             return Err(err("Firefox session changed; refusing to restart"));
         }
         report("Firefox: debugger did not start in the running session. Requesting one graceful restart of the same profile; open tabs may require session restoration.")?;
-        if app_control(&bundle,"quit",Some(pid))?!="requested"{
+        if app_control(&bundle,&exe,"quit",Some(pid))?!="requested"{
             return Err(err("Firefox declined graceful quit; no force quit attempted"));
         }
         let deadline=Instant::now()+Duration::from_secs(25);
         loop{
-            match running(&bundle)?{
+            match running(&bundle,&exe)?{
                 None=>break,
                 Some(current) if current!=pid=>return Err(err("Firefox was relaunched externally; refusing competing launch")),
                 Some(_)=>{}
@@ -218,7 +229,7 @@ function run(argv) {
         if !status.success(){
             // The user authorized a restart, not leaving their browser shut.
             // Best-effort normal reopening with the same existing profile.
-            if running(&bundle).is_ok_and(|v|v.is_none()){
+            if running(&bundle,&exe).is_ok_and(|v|v.is_none()){
                 let _=Command::new("/usr/bin/open").args(["-g","-a"]).arg(&bundle)
                     .args(["--args","--profile"]).arg(&profile).status();
             }
