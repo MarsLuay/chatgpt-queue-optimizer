@@ -1,9 +1,10 @@
-//! Install only the locally validated XPI through an explicitly selected,
-//! already-running Firefox RDP Unix socket. Never start a debugger, change
-//! preferences, use TCP, open DevTools, or create a browsing profile.
+//! Install a validated XPI through a private Firefox RDP Unix socket.
+//! macOS can start an ephemeral listener in the existing profile and request
+//! a graceful restart once if needed. Never change security preferences,
+//! expose TCP, force quit the browser, or create a browsing profile.
 use super::{err,Result};
 use serde_json::{json,Value};
-use std::{fs,io::{BufRead,BufReader,Read,Write},os::unix::{fs::{FileTypeExt,MetadataExt},net::UnixStream},path::Path,time::Duration};
+use std::{fs,io::{BufRead,BufReader,Write},os::unix::{fs::{FileTypeExt,MetadataExt},net::UnixStream},path::Path,time::Duration};
 const MAX:usize=4*1024*1024;
 fn receive(reader:&mut impl BufRead)->Result<Value>{
     let mut header=Vec::new();
@@ -41,7 +42,7 @@ pub(super) fn install(socket:&Path,xpi:&Path,id:&str)->Result<()>{
         return Err(err("Debugger socket must be owned by the current user in a private directory"));
     }
     let mut stream=UnixStream::connect(socket)?;
-    stream.set_read_timeout(Some(Duration::from_secs(4)))?;stream.set_write_timeout(Some(Duration::from_secs(4)))?;
+    stream.set_read_timeout(Some(Duration::from_secs(12)))?;stream.set_write_timeout(Some(Duration::from_secs(4)))?;
     let mut reader=BufReader::new(stream.try_clone()?);
     let greeting=receive(&mut reader)?;
     if greeting["from"]!="root"{return Err(err("Not a Firefox RDP root greeting"));}
@@ -62,4 +63,171 @@ mod tests{
         assert!(receive(&mut std::io::Cursor::new(b"99999999:")).is_err());
         assert!(receive(&mut std::io::Cursor::new(b"bad:")).is_err());
     }
+}
+
+#[cfg(target_os="macos")]
+mod startup {
+    use super::*;
+    use std::{collections::BTreeSet,os::unix::fs::PermissionsExt,path::PathBuf,process::{Command,Stdio},thread,time::Instant};
+    // Only the selected exact application bundle may be inspected or asked
+    // to terminate. NSRunningApplication.terminate is a graceful request.
+    const APP_CONTROL:&str=r#"
+ObjC.import('AppKit');
+function run(argv) {
+    var wanted = argv[0];
+    var operation = argv[1];
+    var apps = $.NSWorkspace.sharedWorkspace.runningApplications;
+    var matches = [];
+    for (var i=0; i<Number(apps.count); i++) {
+        var app=apps.objectAtIndex(i);
+        try {
+            if (ObjC.unwrap(app.bundleURL.path) === wanted) matches.push(app);
+        } catch (_) {}
+    }
+    if (matches.length > 1) return 'ambiguous';
+    if (matches.length === 0) return 'none';
+    var app=matches[0];
+    var pid=String(app.processIdentifier);
+    if (operation === 'quit') {
+        if (pid !== argv[2]) return 'changed';
+        return app.terminate ? 'requested' : 'refused';
+    }
+    return pid;
+}
+"#;
+    fn app_control(bundle:&Path,operation:&str,pid:Option<u32>)->Result<String>{
+        let output=Command::new("/usr/bin/osascript").args(["-l","JavaScript","-e",APP_CONTROL])
+            .arg(bundle).arg(operation).arg(pid.map(|v|v.to_string()).unwrap_or_default()).output()?;
+        if !output.status.success(){return Err(err("Could not query or gracefully quit the selected Firefox application"));}
+        Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+    }
+    fn running(bundle:&Path)->Result<Option<u32>>{
+        match app_control(bundle,"status",None)?.as_str(){
+            "none"=>Ok(None),
+            "ambiguous"=>Err(err("Multiple Firefox processes for the selected bundle; refusing restart")),
+            value=>Ok(Some(value.parse::<u32>().ok().filter(|p|*p>1).ok_or_else(||err("Unverified Firefox application process"))?)),
+        }
+    }
+    // Discover the live profile from Firefox's own open Places database.
+    // Do not infer a default from an arbitrary profile directory or read any
+    // browsing history. Refuse ambiguous or unavailable profile identities.
+    fn active_profile(pid:u32)->Result<PathBuf>{
+        let output=Command::new("/usr/sbin/lsof").args(["-a","-p",&pid.to_string(),"-Fn"]).output()?;
+        if !output.status.success(){return Err(err("Cannot identify the existing Firefox profile; refusing to restart"));}
+        let mut profiles=BTreeSet::new();
+        for line in std::str::from_utf8(&output.stdout)?.lines(){
+            let Some(name)=line.strip_prefix('n')else{continue;};
+            let path=Path::new(name);
+            if path.file_name().and_then(|s|s.to_str())!=Some("places.sqlite"){continue;}
+            let Some(dir)=path.parent()else{continue;};
+            if dir.is_absolute()&&dir.join("prefs.js").is_file()&&dir.join("compatibility.ini").is_file(){
+                profiles.insert(dir.canonicalize()?);
+            }
+        }
+        if profiles.len()!=1{return Err(err("Firefox profile is not uniquely identifiable; refusing to restart"));}
+        Ok(profiles.into_iter().next().unwrap())
+    }
+    struct PrivateSocket{dir:PathBuf}
+    impl PrivateSocket{
+        fn new()->Result<Self>{
+            let output=Command::new("/usr/bin/mktemp").args(["-d","/private/tmp/cpo-rdp.XXXXXXXX"]).output()?;
+            if !output.status.success(){return Err(err("Could not create private debugger directory"));}
+            let dir=PathBuf::from(std::str::from_utf8(&output.stdout)?.trim());
+            let m=fs::symlink_metadata(&dir)?;
+            if !dir.starts_with("/private/tmp")||!m.is_dir()||m.file_type().is_symlink()||m.permissions().mode()&0o077!=0{
+                return Err(err("Unsafe debugger directory"));
+            }
+            Ok(Self{dir})
+        }
+        fn path(&self)->PathBuf{self.dir.join("debug.sock")}
+    }
+    impl Drop for PrivateSocket{
+        fn drop(&mut self){
+            // Disconnecting does not necessarily stop Firefox's listener.
+            // Remove our private endpoint so it is no longer reachable by
+            // pathname; Firefox closes the listener on its next normal quit.
+            let _=fs::remove_file(self.path());
+            let _=fs::remove_dir(&self.dir);
+        }
+    }
+    fn wait_socket(path:&Path,seconds:u64)->bool{
+        let deadline=Instant::now()+Duration::from_secs(seconds);
+        loop{
+            if fs::symlink_metadata(path).is_ok_and(|m|m.file_type().is_socket()){return true;}
+            if Instant::now()>=deadline{return false;}
+            thread::sleep(Duration::from_millis(200));
+        }
+    }
+    fn debugger_args(profile:&Path,socket:&Path)->[&std::ffi::OsStr;4]{
+        [std::ffi::OsStr::new("--profile"),profile.as_os_str(),std::ffi::OsStr::new("--start-debugger-server"),socket.as_os_str()]
+    }
+    pub(super) fn run(exe:&Path,bundle:&Path,xpi:&Path,id:&str,mut report:impl FnMut(&str)->Result<()>)->Result<()>{
+        let bundle=bundle.canonicalize()?;
+        let Some(pid)=running(&bundle)?else{return Err(err("No running Firefox session to identify; use the normal-profile UI fallback"));};
+        let profile=active_profile(pid)?;
+        let private=PrivateSocket::new()?;
+        let socket=private.path();
+        report("Firefox: requesting debugger startup in the current profile using a private Unix socket.")?;
+        // Firefox's command-line remote handler forwards to the profile's
+        // existing process. No URL, new window, no-remote or new profile.
+        let mut remote=Command::new(exe).args(debugger_args(&profile,&socket))
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+        let ready=wait_socket(&socket,8);
+        let _=remote.try_wait();
+        if ready{
+            // An existing listener may be asking for authorization. Never
+            // restart to bypass a rejected or unanswered connection prompt.
+            return install(&socket,xpi,id);
+        }
+        if std::env::var_os("CPO_FIREFOX_NO_RESTART").is_some(){
+            return Err(err("Debugger not started; restart fallback disabled"));
+        }
+        if running(&bundle)?!=Some(pid)||active_profile(pid)?!=profile{
+            return Err(err("Firefox session changed; refusing to restart"));
+        }
+        report("Firefox: debugger did not start in the running session. Requesting one graceful restart of the same profile; open tabs may require session restoration.")?;
+        if app_control(&bundle,"quit",Some(pid))?!="requested"{
+            return Err(err("Firefox declined graceful quit; no force quit attempted"));
+        }
+        let deadline=Instant::now()+Duration::from_secs(25);
+        loop{
+            match running(&bundle)?{
+                None=>break,
+                Some(current) if current!=pid=>return Err(err("Firefox was relaunched externally; refusing competing launch")),
+                Some(_)=>{}
+            }
+            if Instant::now()>=deadline{return Err(err("Firefox did not quit; restart cancelled without force"));}
+            thread::sleep(Duration::from_millis(250));
+        }
+        // A remote invocation that is still running may own the old profile
+        // or be waiting on its lock. Do not start a competing process.
+        if remote.try_wait()?.is_none(){
+            return Err(err("Firefox debugger launch is still running; refusing competing restart"));
+        }
+        if !profile.join("prefs.js").is_file()||!profile.join("compatibility.ini").is_file(){
+            return Err(err("Existing Firefox profile disappeared; refusing to create a new profile"));
+        }
+        let status=Command::new("/usr/bin/open").args(["-g","-a"]).arg(&bundle)
+            .arg("--args").args(debugger_args(&profile,&socket)).status()?;
+        if !status.success(){return Err(err("Could not reopen Firefox normally"));}
+        if !wait_socket(&socket,20){
+            return Err(err("Firefox reopened but did not start its debugger; enable browser/add-on and remote debugging in Firefox if desired"));
+        }
+        install(&socket,xpi,id)
+    }
+    #[cfg(test)]
+    mod tests{
+        use super::*;
+        #[test]fn launch_keeps_exact_profile_and_private_socket(){
+            let args=debugger_args(Path::new("/existing profile"),Path::new("/private/tmp/cpo-rdp.test/debug.sock"));
+            assert_eq!(args[0],"--profile");
+            assert_eq!(args[1],"/existing profile");
+            assert_eq!(args[2],"--start-debugger-server");
+            assert_eq!(args[3],"/private/tmp/cpo-rdp.test/debug.sock");
+        }
+    }
+}
+#[cfg(target_os="macos")]
+pub(super) fn start_or_restart(exe:&Path,bundle:&Path,xpi:&Path,id:&str,report:impl FnMut(&str)->Result<()>)->Result<()>{
+    startup::run(exe,bundle,xpi,id,report)
 }

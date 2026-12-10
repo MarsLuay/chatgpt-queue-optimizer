@@ -56,7 +56,7 @@ fn browser(target:&str,explicit:Option<&str>)->Result<Option<PathBuf>>{
     if cfg!(target_os="macos"){
         roots.extend([PathBuf::from("/Applications"),home().join("Applications")]);
         let names:&[&str]=match target{
-            "Firefox"=>&["Firefox Developer Edition.app/Contents/MacOS/firefox","Firefox.app/Contents/MacOS/firefox"],
+            "Firefox"=>&["Firefox.app/Contents/MacOS/firefox","Firefox Developer Edition.app/Contents/MacOS/firefox"],
             "Chromium"=>&["Chromium.app/Contents/MacOS/Chromium"],
             _=>&["Google Chrome.app/Contents/MacOS/Google Chrome"]
         };
@@ -132,6 +132,10 @@ fn manual(repo:&Path,target:&str,exe:&Path,log:&mut fs::File)->Result<()>{
             .arg(bundle.join("Contents/Info.plist")).output()?;
         if !output.status.success(){return Err(err("Could not identify Firefox application bundle"));}
         let bundle_id=String::from_utf8(output.stdout)?.trim().to_owned();
+        match firefox_background::start_or_restart(exe,bundle,&path,&id,|message|report(log,message)){
+            Ok(())=>return report(log,"Firefox: temporary add-on installed and verified through an automatically started private debugger."),
+            Err(error)=>report(log,&format!("Firefox automatic debugger unavailable: {error}; falling back to guarded UI."))?,
+        }
         let automation=Command::new("/usr/bin/osascript").args(["-e",include_str!("firefox_install.applescript")])
             .arg(&bundle_id).arg(&path).arg(&id).output();
         let state=automation.as_ref().ok().filter(|o|o.status.success())
