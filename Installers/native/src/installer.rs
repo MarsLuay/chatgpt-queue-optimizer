@@ -136,17 +136,30 @@ fn manual(repo:&Path,target:&str,exe:&Path,log:&mut fs::File)->Result<()>{
             Ok(())=>return report(log,"Firefox: temporary add-on installed and verified through an automatically started private debugger."),
             Err(error)=>report(log,&format!("Firefox automatic debugger unavailable: {error}; falling back to guarded UI."))?,
         }
-        let automation=Command::new("/usr/bin/osascript").args(["-e",include_str!("firefox_install.applescript")])
-            .arg(&bundle_id).arg(&path).arg(&id).output();
-        let state=automation.as_ref().ok().filter(|o|o.status.success())
-            .map(|o|String::from_utf8_lossy(&o.stdout).trim().to_owned());
-        match state.as_deref(){
+        let ui_attempt=||->Option<String>{
+            let automation=Command::new("/usr/bin/osascript").args(["-e",include_str!("firefox_install.applescript")])
+                .arg(&bundle_id).arg(&path).arg(&id).output();
+            automation.ok().filter(|o|o.status.success())
+                .map(|o|String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        };
+        match ui_attempt().as_deref(){
             Some("installed")=>return report(log,"Firefox: verified temporary add-on loaded in the existing debugging tab."),
             Some("background")=>{
-                // LaunchServices -g does not activate Firefox. Do not open
-                // another tab while the user is already browsing in Firefox.
-                let _=Command::new("/usr/bin/open").args(["-g","-a"]).arg(bundle)
-                    .arg(browser_page("Firefox").0).status();
+                // LaunchServices -g does not activate Firefox. Retry the
+                // guarded loader briefly if the user selects the opened tab;
+                // never steal focus or send input to another application.
+                let opened=Command::new("/usr/bin/open").args(["-g","-a"]).arg(bundle)
+                    .arg(browser_page("Firefox").0).status().is_ok_and(|s|s.success());
+                if opened{
+                    for _ in 0..8{
+                        std::thread::sleep(std::time::Duration::from_millis(500));
+                        match ui_attempt().as_deref(){
+                            Some("installed")=>return report(log,"Firefox: verified temporary add-on loaded after opening the debugging tab."),
+                            Some("background")=>continue,
+                            _=>break,
+                        }
+                    }
+                }
             }
             _=>{}
         }
@@ -221,7 +234,7 @@ pub(super) fn run(repo:&Path,selection:&str,paths:&[Option<String>;3],opts:&Opti
     }
     if !failures.is_empty(){links.push("Repository - https://github.com/MarsLuay/chatgpt-queue-optimizer".into());}
     help(repo,&links)?;
-    let summary=if failures.is_empty(){"Native installation workflow completed".into()}else{format!("Installation needs attention:\n{}",failures.join("\n"))};
+    let summary=if failures.is_empty(){if opts.no_restart{"Native artifacts prepared; browser installation not verified".into()}else{"Native browser installation workflow completed".into()}}else{format!("Installation needs attention:\n{}",failures.join("\n"))};
     report(&mut log,&summary)?;
     report(&mut log,&format!("Log: {}",build.join("installer.log").display()))?;
     // No modal summary when Firefox was selected on macOS: it would steal
