@@ -92,15 +92,19 @@ function run(argv) {
                 !app.terminated) matches.push(app);
         } catch (_) {}
     }
-    if (matches.length > 1) return 'ambiguous';
-    if (matches.length === 0) return 'none';
-    var app=matches[0];
-    var pid=String(app.processIdentifier);
-    if (operation === 'quit') {
-        if (pid !== argv[2]) return 'changed';
-        return app.terminate ? 'requested' : 'refused';
+    // NSWorkspace can enumerate multiple records for a PID. Select by
+    // process identity, not array length or foreground window order.
+    var byPid = {};
+    for (var j=0; j<matches.length; j++) {
+        var pid=String(matches[j].processIdentifier);
+        byPid[pid]=matches[j];
     }
-    return pid;
+    var pids=Object.keys(byPid);
+    if (operation === 'quit') {
+        if (!Object.prototype.hasOwnProperty.call(byPid,argv[2])) return 'changed';
+        return byPid[argv[2]].terminate ? 'requested' : 'refused';
+    }
+    return pids.length ? pids.join(',') : 'none';
 }
 "#;
     fn app_control(bundle:&Path,exe:&Path,operation:&str,pid:Option<u32>)->Result<String>{
@@ -109,12 +113,13 @@ function run(argv) {
         if !output.status.success(){return Err(err("Could not query or gracefully quit the selected Firefox application"));}
         Ok(String::from_utf8(output.stdout)?.trim().to_owned())
     }
-    fn running(bundle:&Path,exe:&Path)->Result<Option<u32>>{
-        match app_control(bundle,exe,"status",None)?.as_str(){
-            "none"=>Ok(None),
-            "ambiguous"=>Err(err("Multiple main Firefox applications for the selected executable; refusing ambiguous profile restart")),
-            value=>Ok(Some(value.parse::<u32>().ok().filter(|p|*p>1).ok_or_else(||err("Unverified Firefox application process"))?)),
-        }
+    fn parse_pids(value:&str)->Result<BTreeSet<u32>>{
+        if value=="none"{return Ok(BTreeSet::new());}
+        value.split(',').map(|v|v.parse::<u32>().ok().filter(|p|*p>1)
+            .ok_or_else(||err("Unverified Firefox application process"))).collect()
+    }
+    fn running(bundle:&Path,exe:&Path)->Result<BTreeSet<u32>>{
+        parse_pids(&app_control(bundle,exe,"status",None)?)
     }
     // Discover the live profile from Firefox's own open Places database.
     // Do not infer a default from an arbitrary profile directory or read any
@@ -134,6 +139,48 @@ function run(argv) {
         }
         if profiles.len()!=1{return Err(err("Firefox profile is not uniquely identifiable; refusing to restart"));}
         Ok(profiles.into_iter().next().unwrap())
+    }
+    // Only use a configured default when it identifies exactly one of
+    // the active profile owners. Do not assume a profile name or select the
+    // oldest/newest PID. The install-specific defaults may differ across
+    // Firefox editions; conflicting active defaults remain ambiguous.
+    fn configured_defaults(text:&str,root:&Path)->BTreeSet<PathBuf>{
+        let mut defaults=BTreeSet::new();
+        let mut in_section=false;
+        for line in text.lines(){
+            let line=line.trim();
+            if line.starts_with('['){in_section=line.ends_with(']')&&line.len()>2;continue;}
+            if !in_section{continue;}
+            if let Some(value)=line.strip_prefix("Default="){
+                let value=value.trim();
+                if value.is_empty(){continue;}
+                let path=Path::new(value);
+                let path=if path.is_absolute(){path.to_owned()}else{root.join(path)};
+                if let Ok(path)=path.canonicalize(){defaults.insert(path);}
+            }
+        }
+        defaults
+    }
+    fn choose_owner(owners:&[(u32,PathBuf)],defaults:&BTreeSet<PathBuf>)->Option<(u32,PathBuf)>{
+        if owners.len()==1{return owners.first().cloned();}
+        let mut matching=owners.iter().filter(|(_,profile)|defaults.contains(profile));
+        let first=matching.next()?;
+        if matching.next().is_some(){None}else{Some(first.clone())}
+    }
+    fn select_owner(pids:&BTreeSet<u32>)->Result<(u32,PathBuf)>{
+        let owners:Vec<_>=pids.iter().filter_map(|&pid|active_profile(pid).ok().map(|profile|(pid,profile))).collect();
+        let defaults=if owners.len()>1{
+            std::env::var_os("HOME").map(PathBuf::from).and_then(|home|{
+                let root=home.join("Library/Application Support/Firefox");
+                let file=root.join("installs.ini");
+                if fs::metadata(&file).ok()?.len()>1024*1024{return None;}
+                let text=fs::read_to_string(file).ok()?;
+                Some(configured_defaults(&text,&root))
+            }).unwrap_or_default()
+        }else{BTreeSet::new()};
+        choose_owner(&owners,&defaults).ok_or_else(||err(format!(
+            "Cannot select Firefox profile safely: {} unique browser PIDs, {} verified profile owners, {} configured defaults; no restart attempted",
+            pids.len(),owners.len(),defaults.len())))
     }
     struct PrivateSocket{dir:PathBuf}
     impl PrivateSocket{
@@ -173,9 +220,10 @@ function run(argv) {
         let bundle=bundle.canonicalize()?;
         let exe=exe.canonicalize()?;
         if !exe.starts_with(bundle.join("Contents/MacOS")){return Err(err("Firefox executable outside selected application bundle"));}
-        let Some(pid)=running(&bundle,&exe)?else{return Err(err("No running Firefox session to identify; use the normal-profile UI fallback"));};
-        let profile=active_profile(pid)?;
-        report("Firefox: identified one main browser application and its existing profile; helper processes excluded.")?;
+        let initial=running(&bundle,&exe)?;
+        if initial.is_empty(){return Err(err("No running Firefox session to identify; use the normal-profile UI fallback"));}
+        let (pid,profile)=select_owner(&initial)?;
+        report(&format!("Firefox: selected verified profile owner PID {pid} from {} unique browser candidates.",initial.len()))?;
         let private=PrivateSocket::new()?;
         let socket=private.path();
         report("Firefox: requesting debugger startup in the current profile using a private Unix socket.")?;
@@ -199,7 +247,8 @@ function run(argv) {
         if remote.try_wait()?.is_none(){
             return Err(err("Firefox debugger command is still running; restart deferred"));
         }
-        if running(&bundle,&exe)?!=Some(pid)||active_profile(pid)?!=profile{
+        let current=running(&bundle,&exe)?;
+        if !current.contains(&pid)||select_owner(&current)?!=(pid,profile.clone())||active_profile(pid)?!=profile{
             return Err(err("Firefox session changed; refusing to restart"));
         }
         report("Firefox: debugger did not start in the running session. Requesting one graceful restart of the same profile; open tabs may require session restoration.")?;
@@ -207,15 +256,20 @@ function run(argv) {
             return Err(err("Firefox declined graceful quit; no force quit attempted"));
         }
         let deadline=Instant::now()+Duration::from_secs(25);
-        loop{
-            match running(&bundle,&exe)?{
-                None=>break,
-                Some(current) if current!=pid=>return Err(err("Firefox was relaunched externally; refusing competing launch")),
-                Some(_)=>{}
+        let remaining=loop{
+            let live=running(&bundle,&exe)?;
+            if live.iter().any(|candidate|!current.contains(candidate)){
+                return Err(err("Firefox was relaunched externally; refusing competing launch"));
+            }
+            if !live.contains(&pid){
+                if live.iter().any(|candidate|active_profile(*candidate).is_ok_and(|p|p==profile)){
+                    return Err(err("Selected Firefox profile is already running; refusing competing launch"));
+                }
+                break live;
             }
             if Instant::now()>=deadline{return Err(err("Firefox did not quit; restart cancelled without force"));}
             thread::sleep(Duration::from_millis(250));
-        }
+        };
         // A remote invocation that is still running may own the old profile
         // or be waiting on its lock. Do not start a competing process.
         if remote.try_wait()?.is_none(){
@@ -224,13 +278,17 @@ function run(argv) {
         if !profile.join("prefs.js").is_file()||!profile.join("compatibility.ini").is_file(){
             return Err(err("Existing Firefox profile disappeared; refusing to create a new profile"));
         }
-        let status=Command::new("/usr/bin/open").args(["-g","-a"]).arg(&bundle)
+        // If other browser processes remain, LaunchServices must start
+        // the selected existing profile rather than forward to their windows.
+        // Firefox's own profile locking remains authoritative.
+        let launch_flag=if remaining.is_empty(){"-g"}else{"-gn"};
+        let status=Command::new("/usr/bin/open").args([launch_flag,"-a"]).arg(&bundle)
             .arg("--args").args(debugger_args(&profile,&socket)).status()?;
         if !status.success(){
             // The user authorized a restart, not leaving their browser shut.
             // Best-effort normal reopening with the same existing profile.
-            if running(&bundle,&exe).is_ok_and(|v|v.is_none()){
-                let _=Command::new("/usr/bin/open").args(["-g","-a"]).arg(&bundle)
+            if running(&bundle,&exe).is_ok_and(|v|v.is_subset(&remaining)&&!v.iter().any(|p|active_profile(*p).is_ok_and(|p|p==profile))){
+                let _=Command::new("/usr/bin/open").args([launch_flag,"-a"]).arg(&bundle)
                     .args(["--args","--profile"]).arg(&profile).status();
             }
             return Err(err("Could not reopen Firefox with the debugger; normal reopening attempted"));
@@ -243,6 +301,21 @@ function run(argv) {
     #[cfg(test)]
     mod tests{
         use super::*;
+        #[test]fn duplicates_are_not_distinct_processes(){
+            assert_eq!(parse_pids("42,42,43").unwrap(),BTreeSet::from([42,43]));
+            assert!(parse_pids("42,garbage").is_err());
+            assert!(parse_pids("none").unwrap().is_empty());
+        }
+        #[test]fn owner_selection_requires_unique_profile_or_default(){
+            let a=PathBuf::from("/profiles/default");
+            let b=PathBuf::from("/profiles/other");
+            let owners=vec![(42,a.clone()),(43,b.clone())];
+            assert_eq!(choose_owner(&owners[..1],&BTreeSet::new()),Some((42,a.clone())));
+            assert_eq!(choose_owner(&owners,&BTreeSet::from([a.clone()])),Some((42,a.clone())));
+            assert!(choose_owner(&owners,&BTreeSet::new()).is_none());
+            assert!(choose_owner(&owners,&BTreeSet::from([a.clone(),b])).is_none());
+            assert!(choose_owner(&[(42,a.clone()),(43,a.clone())],&BTreeSet::from([a])).is_none());
+        }
         #[test]fn launch_keeps_exact_profile_and_private_socket(){
             let args=debugger_args(Path::new("/existing profile"),Path::new("/private/tmp/cpo-rdp.test/debug.sock"));
             assert_eq!(args[0],"--profile");
