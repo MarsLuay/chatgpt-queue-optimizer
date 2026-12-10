@@ -182,6 +182,20 @@ function run(argv) {
             "Cannot select Firefox profile safely: {} unique browser PIDs, {} verified profile owners, {} configured defaults; no restart attempted",
             pids.len(),owners.len(),defaults.len())))
     }
+    // Firefox gates --start-debugger-server on both developer preferences.
+    // Inspect only the two exact pref declarations; absence is not proof of
+    // the effective value (policy/defaults can override it). Do not modify
+    // prefs or disable the connection authorization prompt.
+    fn explicitly_disabled_debugger(profile:&Path)->bool{
+        let path=profile.join("prefs.js");
+        if !fs::symlink_metadata(&path).is_ok_and(|m|m.is_file()&&m.len()<=16*1024*1024){return false;}
+        let Ok(text)=fs::read_to_string(path) else{return false;};
+        ["devtools.chrome.enabled","devtools.debugger.remote-enabled"].iter().any(|key|{
+            let prefix=format!("user_pref(\"{key}\",");
+            text.lines().filter_map(|line|line.trim().strip_prefix(&prefix))
+                .last().is_some_and(|value|value.trim()=="false);")
+        })
+    }
     struct PrivateSocket{dir:PathBuf}
     impl PrivateSocket{
         fn new()->Result<Self>{
@@ -238,6 +252,9 @@ function run(argv) {
             // restart to bypass a rejected or unanswered connection prompt.
             return install(&socket,xpi,id);
         }
+        if explicitly_disabled_debugger(&profile){
+            return Err(err("Firefox profile records remote debugging as disabled; skipping futile restart. Use the guarded add-on UI or enable browser/add-on and remote debugging explicitly."));
+        }
         if std::env::var_os("CPO_FIREFOX_NO_RESTART").is_some(){
             return Err(err("Debugger not started; restart fallback disabled"));
         }
@@ -293,7 +310,7 @@ function run(argv) {
             }
             return Err(err("Could not reopen Firefox with the debugger; normal reopening attempted"));
         }
-        if !wait_socket(&socket,20){
+        if !wait_socket(&socket,45){
             return Err(err("Firefox reopened but did not start its debugger; enable browser/add-on and remote debugging in Firefox if desired"));
         }
         install(&socket,xpi,id)
