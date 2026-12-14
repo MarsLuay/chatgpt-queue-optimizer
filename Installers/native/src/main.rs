@@ -29,6 +29,53 @@ fn fixture_stamp()->String{
     static NEXT:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
     format!("{}-{}",stamp(),NEXT.fetch_add(1,std::sync::atomic::Ordering::Relaxed))
 }
+// Keep the source checkout and all generated output separate in external
+// installer mode. Standalone development and release builds retain their
+// original layout. Children inherit the same explicit artifact root.
+fn artifact_root(repo:&Path)->PathBuf{
+    env::var_os("CPO_ARTIFACT_ROOT").map(PathBuf::from).unwrap_or_else(||repo.to_owned())
+}
+fn build_root(repo:&Path)->PathBuf{artifact_root(repo).join("build")}
+fn validate_artifact_root(repo:&Path)->Result<()>{
+    let Some(value)=env::var_os("CPO_ARTIFACT_ROOT")else{return Ok(());};
+    #[cfg(target_os="macos")]{
+        use std::os::unix::fs::MetadataExt;
+        let path=PathBuf::from(value);
+        let base=PathBuf::from(env::var_os("INSTALL_DEPENDENCIES_EXTERNAL_ROOT").ok_or_else(||err("External installer root missing"))?);
+        let mount=base.parent().ok_or_else(||err("External installer mount missing"))?;
+        let mut hash=0xcbf29ce484222325u64;
+        for b in repo.as_os_str().as_encoded_bytes(){hash=(hash^u64::from(*b)).wrapping_mul(0x100000001b3);}
+        if mount.parent()!=Some(Path::new("/Volumes"))||path!=base.join(format!("queue-optimizer-{hash:016x}"))||
+            path.canonicalize()?!=path||base.canonicalize()?!=base||path.starts_with(repo){
+            return Err(err("Invalid external Queue Optimizer artifact root"));
+        }
+        let root=fs::symlink_metadata(&base)?;
+        let m=fs::symlink_metadata(&path)?;
+        let volume=fs::symlink_metadata(mount)?;
+        let internal=fs::metadata("/System/Volumes/Data")?;
+        let uid=std::process::Command::new("/usr/bin/id").arg("-u").output()?;
+        if !uid.status.success(){return Err(err("Cannot verify artifact owner"));}
+        let uid=std::str::from_utf8(&uid.stdout)?.trim().parse::<u32>()?;
+        if uid==0||!root.is_dir()||!m.is_dir()||!volume.is_dir()||root.uid()!=uid||m.uid()!=uid||
+            root.mode()&0o077!=0||m.mode()&0o077!=0||root.dev()!=m.dev()||root.dev()!=volume.dev()||root.dev()==internal.dev(){
+            return Err(err("External artifact root is not private on a separate volume"));
+        }
+        // Reject redirected descendants before any generation or publication.
+        fn check(path:&Path,uid:u32,dev:u64)->Result<()>{
+            for entry in fs::read_dir(path)?{
+                let entry=entry?;let m=fs::symlink_metadata(entry.path())?;
+                if m.uid()!=uid||m.dev()!=dev||m.mode()&0o022!=0||(!m.is_dir()&&!m.is_file()){
+                    return Err(err("Unsafe external artifact cache entry"));
+                }
+                if m.is_dir(){check(&entry.path(),uid,dev)?;}
+            }
+            Ok(())
+        }
+        check(&path,uid,root.dev())?;
+        Ok(())
+    }
+    #[cfg(not(target_os="macos"))]{let _=(repo,value);Err(err("External installer artifact root is supported only on macOS"))}
+}
 fn checked(command:&mut Command)->Result<()> {
     let status=command.status()?;
     if !status.success(){return Err(err(format!("Child process failed: {status}")));}
@@ -235,7 +282,7 @@ fn write_firefox_source_receipt(root:&Path)->Result<String>{
     Ok(source_hash)
 }
 fn latest_signed_firefox_info(repo:&Path)->Result<(String,Option<String>)>{
-    let path=repo.join("build").join(format!("amo-latest-{}-{}.xpi",std::process::id(),stamp()));
+    let path=build_root(repo).join(format!("amo-latest-{}-{}.xpi",std::process::id(),stamp()));
     let output=Command::new("curl").args(["--fail","--location","--silent","--show-error","--max-time","90","--output"])
         .arg(&path).arg(AMO_LATEST_XPI).output()?;
     if !output.status.success(){
@@ -266,7 +313,7 @@ fn write_package_receipt(path:&Path,value:&Value)->Result<()>{
     Ok(())
 }
 fn package(repo:&Path)->Result<String>{
-    let build=repo.join("build");fs::create_dir_all(&build)?;
+    let build=build_root(repo);fs::create_dir_all(&build)?;
     let lock=build.join("optimizer-package.lock");
     fs::create_dir(&lock).map_err(|e|err(format!("Cannot acquire package lock (remove only if no optimizer build is running): {e}")))?;
     let _lock=Cleanup(lock);
@@ -279,7 +326,7 @@ fn package(repo:&Path)->Result<String>{
     let saved=fs::read(&snapshot_receipt).ok().and_then(|raw|serde_json::from_slice::<Value>(&raw).ok());
     let active=fs::read(&receipt).ok().and_then(|raw|serde_json::from_slice::<Value>(&raw).ok());
     if let Some(saved)=active.as_ref().filter(|saved|saved["input"].as_str()==Some(input.as_str())){
-        if let Ok(output)=package_output_hash(repo){
+        if let Ok(output)=package_output_hash(&artifact_root(repo)){
             if saved["output"].as_str()==Some(output.as_str()){
                 let version=package_version(repo)?;
                 // A valid active cache from an older installer is still usable;
@@ -299,8 +346,8 @@ fn package(repo:&Path)->Result<String>{
             copy_package_outputs(&snapshot,&stage)?;
             // Invalidate the active receipt before replacing any output.
             if receipt.exists(){fs::remove_file(&receipt)?;}
-            for relative in package_outputs(){publish_path(&stage.join(&relative),&repo.join(&relative))?;}
-            let output=package_output_hash(repo)?;
+            for relative in package_outputs(){publish_path(&stage.join(&relative),&artifact_root(repo).join(&relative))?;}
+            let output=package_output_hash(&artifact_root(repo))?;
             if saved["active_output"].as_str()!=Some(output.as_str())||package_input_hash(repo)?!=input{
                 return Err(err("Restored package failed integrity or source validation; retry"));
             }
@@ -312,7 +359,7 @@ fn package(repo:&Path)->Result<String>{
     }
     let version=package_uncached(repo)?;
     if package_input_hash(repo)?!=input{return Err(err("Package sources changed during build; retry"));}
-    let output=package_output_hash(repo)?;
+    let output=package_output_hash(&artifact_root(repo))?;
     save_package_snapshot(repo,&profiles,&snapshot,&input,&output)?;
     write_package_receipt(&receipt,&json!({"input":input,"output":output}))?;
     Ok(version)
@@ -325,7 +372,7 @@ fn snapshot_valid(snapshot:&Path,input:&str)->bool{
 fn save_package_snapshot(repo:&Path,profiles:&Path,snapshot:&Path,input:&str,output:&str)->Result<()>{
     let stage=profiles.join(format!("stage-{}-{}",std::process::id(),stamp()));
     fs::create_dir(&stage)?;let _cleanup=Cleanup(stage.clone());
-    copy_package_outputs(repo,&stage)?;
+    copy_package_outputs(&artifact_root(repo),&stage)?;
     publish_path(&stage,snapshot)?;
     let hash=package_output_hash(snapshot)?;
     write_package_receipt(&snapshot.join("receipt.json"),&json!({"input":input,"active_output":output,"snapshot_output":hash}))?;
@@ -336,7 +383,7 @@ fn package_uncached(repo:&Path)->Result<String>{
     let base:Value=serde_json::from_slice(&fs::read(repo.join("manifest.json"))?)?;
     let version=base["version"].as_str().filter(|s|!s.is_empty()).ok_or_else(||err("Missing version"))?.to_owned();
     let ff=firefox_manifest(&base)?;
-    let build=repo.join("build");fs::create_dir_all(&build)?;
+    let build=build_root(repo);fs::create_dir_all(&build)?;
     let stage=build.join(format!("native-stage-{}-{}",std::process::id(),stamp()));
     fs::create_dir(&stage)?;let _cleanup=Cleanup(stage.clone());
     build_wasm(repo,&stage)?;
@@ -354,19 +401,19 @@ fn package_uncached(repo:&Path)->Result<String>{
     let firefox="chatgpt-queue-optimizer-firefox-store.zip";
     archive(&stage.join("chrome-src"),&stage.join(chrome))?;
     archive(&stage.join("firefox-src"),&stage.join(firefox))?;
-    for &(name,_) in MODULES{let file=format!("{name}.wasm");publish_path(&stage.join(&file),&repo.join(&file))?;}
-    publish_path(&stage.join(wasm_bindings::OUTPUT),&repo.join(wasm_bindings::OUTPUT))?;
-    publish_path(&stage.join(browser_api_bindings::OUTPUT),&repo.join(browser_api_bindings::OUTPUT))?;
-    publish_path(&stage.join(history_viewer_bindings::OUTPUT),&repo.join(history_viewer_bindings::OUTPUT))?;
-    publish_path(&stage.join(history_store_bindings::OUTPUT),&repo.join(history_store_bindings::OUTPUT))?;
-    publish_path(&stage.join(queue_bindings::OUTPUT),&repo.join(queue_bindings::OUTPUT))?;
-    publish_path(&stage.join(content_bindings::OUTPUT),&repo.join(content_bindings::OUTPUT))?;
-    publish_path(&stage.join(lite_bindings::OUTPUT),&repo.join(lite_bindings::OUTPUT))?;
-    publish_path(&stage.join(popup_bindings::OUTPUT),&repo.join(popup_bindings::OUTPUT))?;
-    publish_path(&stage.join(browser_bridge_bindings::OUTPUT),&repo.join(browser_bridge_bindings::OUTPUT))?;
-    publish_path(&stage.join(background_bindings::OUTPUT),&repo.join(background_bindings::OUTPUT))?;
+    for &(name,_) in MODULES{let file=format!("{name}.wasm");publish_path(&stage.join(&file),&artifact_root(repo).join(&file))?;}
+    publish_path(&stage.join(wasm_bindings::OUTPUT),&artifact_root(repo).join(wasm_bindings::OUTPUT))?;
+    publish_path(&stage.join(browser_api_bindings::OUTPUT),&artifact_root(repo).join(browser_api_bindings::OUTPUT))?;
+    publish_path(&stage.join(history_viewer_bindings::OUTPUT),&artifact_root(repo).join(history_viewer_bindings::OUTPUT))?;
+    publish_path(&stage.join(history_store_bindings::OUTPUT),&artifact_root(repo).join(history_store_bindings::OUTPUT))?;
+    publish_path(&stage.join(queue_bindings::OUTPUT),&artifact_root(repo).join(queue_bindings::OUTPUT))?;
+    publish_path(&stage.join(content_bindings::OUTPUT),&artifact_root(repo).join(content_bindings::OUTPUT))?;
+    publish_path(&stage.join(lite_bindings::OUTPUT),&artifact_root(repo).join(lite_bindings::OUTPUT))?;
+    publish_path(&stage.join(popup_bindings::OUTPUT),&artifact_root(repo).join(popup_bindings::OUTPUT))?;
+    publish_path(&stage.join(browser_bridge_bindings::OUTPUT),&artifact_root(repo).join(browser_bridge_bindings::OUTPUT))?;
+    publish_path(&stage.join(background_bindings::OUTPUT),&artifact_root(repo).join(background_bindings::OUTPUT))?;
     for file in ["chrome-src","firefox-src",chrome,firefox]{publish_path(&stage.join(file),&build.join(file))?;}
-    println!("Packaged v{version}: build/{chrome}, build/{firefox}");
+    println!("Packaged v{version}: {}, {}",build.join(chrome).display(),build.join(firefox).display());
     Ok(version)
 }
 fn logged_child(command:&mut Command, log:&mut fs::File)->Result<i32>{
@@ -393,7 +440,7 @@ fn install(repo:&Path, browser:&str, paths:&[Option<String>;3])->Result<()>{
         match line.trim(){"1"=>"Firefox","2"=>"Chromium",_=>return Err(err("Invalid browser selection"))}
     }else{browser};
     let targets=match browser{"All"=>vec!["Firefox","Chromium"],"Firefox"|"Chromium"|"Chrome"=>vec![browser],_=>return Err(err("Unknown browser"))};
-    let logs=repo.join("build/logs");fs::create_dir_all(&logs)?;
+    let logs=build_root(repo).join("logs");fs::create_dir_all(&logs)?;
     let log_path=logs.join(format!("install-local-{}-{}.log",stamp(),std::process::id()));
     let mut log=fs::File::create(&log_path)?;
     let result=(||->Result<()>{
@@ -465,9 +512,9 @@ fn finish_upload(local_only:bool,managed:bool,local_failed:bool,credentials:impl
 }
 fn publish(repo:&Path,local_only:bool,configured:Option<(String,String)>)->Result<()>{
     let version=package(repo)?;
-    let source=repo.join("build/firefox-src");let artifacts=repo.join("build/amo-artifacts");
+    let source=build_root(repo).join("firefox-src");let artifacts=build_root(repo).join("amo-artifacts");
     fs::create_dir_all(&artifacts)?;
-    let logs=repo.join("build/logs");fs::create_dir_all(&logs)?;
+    let logs=build_root(repo).join("logs");fs::create_dir_all(&logs)?;
     let managed=configured.is_some();
     let skip_local_test=env::var("CPO_SKIP_FIREFOX_TEMPORARY_TEST").as_deref()==Ok("true");
     let local_failed=if skip_local_test{
@@ -520,6 +567,12 @@ fn credentials()->Result<(String,String)>{
     read_credentials_with(key,secret,io::stdin().is_terminal(),|prompt|Ok(rpassword::prompt_password(prompt)?))
 }
 pub(crate) fn auto_publish_if_different(repo:&Path)->Result<String>{
+    if env::var_os("CPO_ARTIFACT_ROOT").is_some(){
+        // Managed publishing runs repository-local npm checks against generated
+        // files. Do not silently test stale internal artifacts or repopulate
+        // internal storage. Signed AMO installation remains independent.
+        return Ok("AMO auto-publish deferred in external artifact mode; unsigned local installation continues. Run the standalone managed publisher for release validation.".into());
+    }
     let profile=env::var("CPO_WASM_PROFILE").unwrap_or_else(|_|"standard".into());
     if profile!="standard"{
         return Ok(format!("AMO auto-publish skipped for the {profile} build profile; only canonical standard artifacts are submitted. The unsigned Firefox installation will still be attempted."));
@@ -530,7 +583,7 @@ pub(crate) fn auto_publish_if_different(repo:&Path)->Result<String>{
         return Ok("AMO auto-publish skipped: configure WEB_EXT_API_KEY and WEB_EXT_API_SECRET; unsigned Firefox installation will still be attempted.".into());
     }
     package(repo)?;
-    let source=repo.join("build/firefox-src");
+    let source=build_root(repo).join("firefox-src");
     let local_hash=firefox_source_hash(&source)?;
     let force=env::var("CPO_AMO_FORCE_PUBLISH").as_deref()==Ok("true");
     let receipt_path=repo.join(".amo-release.json");
@@ -558,6 +611,7 @@ fn managed_publish(repo:&Path)->Result<()>{
     managed_publish_versioned(repo,None)
 }
 fn managed_publish_versioned(repo:&Path,minimum_version:Option<&str>)->Result<()>{
+    if env::var_os("CPO_ARTIFACT_ROOT").is_some(){return Err(err("Managed release validation requires standalone source-local output"));}
     managed_publish_with(repo,minimum_version,||{
         secrets::require_clean(repo)?;
         package(repo)?;
@@ -565,7 +619,7 @@ fn managed_publish_versioned(repo:&Path,minimum_version:Option<&str>)->Result<()
         checked(npm().current_dir(repo).args(["run","check"]))?;
         checked(Command::new("cargo").current_dir(repo).args(["test","--manifest-path","Installers/native/Cargo.toml"]))?;
         for (_,source) in MODULES{
-            let executable=repo.join("build").join(format!("release-test-{}{}",source.trim_end_matches(".rs"),env::consts::EXE_SUFFIX));
+            let executable=build_root(repo).join(format!("release-test-{}{}",source.trim_end_matches(".rs"),env::consts::EXE_SUFFIX));
             checked(Command::new("rustc").current_dir(repo).args(["--edition=2021","--test"]).arg(repo.join("rust").join(source)).arg("-o").arg(&executable))?;
             checked(&mut Command::new(&executable))?;
         }
@@ -604,8 +658,8 @@ fn managed_publish_with(repo:&Path,minimum_version:Option<&str>,preflight:impl F
         return Err(e);
     }
     let receipt_path=repo.join(".amo-release.json");
-    let receipt_written=if repo.join("build/firefox-src").is_dir(){
-        let source_hash=firefox_source_hash(&repo.join("build/firefox-src"))?;
+    let receipt_written=if build_root(repo).join("firefox-src").is_dir(){
+        let source_hash=firefox_source_hash(&build_root(repo).join("firefox-src"))?;
         fs::write(&receipt_path,serde_json::to_vec_pretty(&json!({
             "schema":1,"source_hash":source_hash,"version":next,"channel":"listed","status":"submitted"
         }))?)?;
@@ -629,21 +683,21 @@ fn managed_publish_with(repo:&Path,minimum_version:Option<&str>,preflight:impl F
     Ok(())
 }
 fn build_only(repo:&Path)->Result<()>{
-    let dir=repo.join("build");fs::create_dir_all(&dir)?;
+    let dir=build_root(repo);fs::create_dir_all(&dir)?;
     let stage=dir.join(format!("wasm-stage-{}-{}",std::process::id(),stamp()));
     fs::create_dir(&stage)?;let _cleanup=Cleanup(stage.clone());
     build_wasm(repo,&stage)?;
-    for &(name,_) in MODULES{let file=format!("{name}.wasm");publish_path(&stage.join(&file),&repo.join(&file))?;}
-    publish_path(&stage.join(wasm_bindings::OUTPUT),&repo.join(wasm_bindings::OUTPUT))?;
-    publish_path(&stage.join(browser_api_bindings::OUTPUT),&repo.join(browser_api_bindings::OUTPUT))?;
-    publish_path(&stage.join(history_viewer_bindings::OUTPUT),&repo.join(history_viewer_bindings::OUTPUT))?;
-    publish_path(&stage.join(history_store_bindings::OUTPUT),&repo.join(history_store_bindings::OUTPUT))?;
-    publish_path(&stage.join(queue_bindings::OUTPUT),&repo.join(queue_bindings::OUTPUT))?;
-    publish_path(&stage.join(content_bindings::OUTPUT),&repo.join(content_bindings::OUTPUT))?;
-    publish_path(&stage.join(lite_bindings::OUTPUT),&repo.join(lite_bindings::OUTPUT))?;
-    publish_path(&stage.join(popup_bindings::OUTPUT),&repo.join(popup_bindings::OUTPUT))?;
-    publish_path(&stage.join(browser_bridge_bindings::OUTPUT),&repo.join(browser_bridge_bindings::OUTPUT))?;
-    publish_path(&stage.join(background_bindings::OUTPUT),&repo.join(background_bindings::OUTPUT))?;
+    for &(name,_) in MODULES{let file=format!("{name}.wasm");publish_path(&stage.join(&file),&artifact_root(repo).join(&file))?;}
+    publish_path(&stage.join(wasm_bindings::OUTPUT),&artifact_root(repo).join(wasm_bindings::OUTPUT))?;
+    publish_path(&stage.join(browser_api_bindings::OUTPUT),&artifact_root(repo).join(browser_api_bindings::OUTPUT))?;
+    publish_path(&stage.join(history_viewer_bindings::OUTPUT),&artifact_root(repo).join(history_viewer_bindings::OUTPUT))?;
+    publish_path(&stage.join(history_store_bindings::OUTPUT),&artifact_root(repo).join(history_store_bindings::OUTPUT))?;
+    publish_path(&stage.join(queue_bindings::OUTPUT),&artifact_root(repo).join(queue_bindings::OUTPUT))?;
+    publish_path(&stage.join(content_bindings::OUTPUT),&artifact_root(repo).join(content_bindings::OUTPUT))?;
+    publish_path(&stage.join(lite_bindings::OUTPUT),&artifact_root(repo).join(lite_bindings::OUTPUT))?;
+    publish_path(&stage.join(popup_bindings::OUTPUT),&artifact_root(repo).join(popup_bindings::OUTPUT))?;
+    publish_path(&stage.join(browser_bridge_bindings::OUTPUT),&artifact_root(repo).join(browser_bridge_bindings::OUTPUT))?;
+    publish_path(&stage.join(background_bindings::OUTPUT),&artifact_root(repo).join(background_bindings::OUTPUT))?;
     Ok(())
 }
 
@@ -721,6 +775,7 @@ fn run()->Result<()>{
         return Ok(());
     }
     if !repo.join("manifest.json").is_file(){return Err(err("Missing extension manifest"));}
+    validate_artifact_root(&repo)?;
     match action.as_str(){"package"=>{package(&repo)?;},"build"=>build_only(&repo)?,"install"=>install(&repo,&browser,&paths)?,
         "install-auto"=>installer::run(&repo,&browser,&paths,&installer_options)?,
         "native-ui"=>{
