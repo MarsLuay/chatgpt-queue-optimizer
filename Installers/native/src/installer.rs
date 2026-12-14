@@ -115,13 +115,12 @@ fn browser_page(target:&str)->(&'static str,Vec<&'static str>){
 fn manual(repo:&Path,target:&str,exe:&Path,log:&mut fs::File)->Result<()>{
     let firefox=target=="Firefox";
     let (path,id)=local_artifacts::prepare(repo,firefox)?;
-    #[cfg(unix)]
+    #[cfg(all(unix,not(target_os="macos")))]
     if firefox {
         if let Some(socket)=env::var_os("CPO_FIREFOX_DEBUG_SOCKET"){
-            match firefox_background::install(&PathBuf::from(socket),&path,&id){
-                Ok(())=>return report(log,"Firefox: verified temporary add-on installed through the existing local debugger; no tab or focus change."),
-                Err(e)=>report(log,&format!("Firefox background debugger unavailable: {e}"))?,
-            }
+            // Explicit sockets on other Unix systems are caller-selected;
+            // do not fall through to a different browser/profile on error.
+            return firefox_background::install(&PathBuf::from(socket),&path,&id,|message|report(log,message));
         }
     }
     #[cfg(target_os="macos")]
@@ -132,9 +131,23 @@ fn manual(repo:&Path,target:&str,exe:&Path,log:&mut fs::File)->Result<()>{
             .arg(bundle.join("Contents/Info.plist")).output()?;
         if !output.status.success(){return Err(err("Could not identify Firefox application bundle"));}
         let bundle_id=String::from_utf8(output.stdout)?.trim().to_owned();
+        if let Some(socket)=env::var_os("CPO_FIREFOX_DEBUG_SOCKET"){
+            // Never switch profiles or start another listener after an
+            // explicitly selected socket fails or awaits authorization.
+            return firefox_background::install_existing(exe,bundle,&PathBuf::from(socket),&path,&id,|message|report(log,message));
+        }
         match firefox_background::start_or_restart(exe,bundle,&path,&id,|message|report(log,message)){
-            Ok(())=>return report(log,"Firefox: temporary add-on installed and verified through an automatically started private debugger."),
-            Err(error)=>report(log,&format!("Firefox automatic debugger unavailable: {error}; falling back to guarded UI."))?,
+            Ok(())=>return report(log,"Firefox: temporary add-on installed and verified through the private debugger."),
+            Err(error) if firefox_background::authorization_uncertain(error.as_ref())=>{
+                report(log,&format!("Firefox authorization not established: {error}; no second connection, restart or UI fallback attempted."))?;
+                return Err(error);
+            }
+            Err(error)=>{
+                report(log,&format!("Firefox automatic debugger unavailable: {error}; no automatic browser mutation will be replayed."))?;
+                // Only a listener which never started is eligible for the
+                // UI route. Other errors can follow an ambiguous mutation.
+                if !error.to_string().starts_with("Debugger not started;"){return Err(error);}
+            }
         }
         let ui_attempt=||->Option<String>{
             let automation=Command::new("/usr/bin/osascript").args(["-e",include_str!("firefox_install.applescript")])
@@ -143,7 +156,10 @@ fn manual(repo:&Path,target:&str,exe:&Path,log:&mut fs::File)->Result<()>{
                 .map(|o|String::from_utf8_lossy(&o.stdout).trim().to_owned())
         };
         match ui_attempt().as_deref(){
-            Some("installed")=>return report(log,"Firefox: verified temporary add-on loaded in the existing debugging tab."),
+            Some("installed")=>{
+                report(log,"Firefox UI reports the expected add-on and fingerprinted filename; independent live RDP verification remains unavailable.")?;
+                return Err(err("Firefox UI installation reported; live source/version verification pending"));
+            },
             Some("background")=>{
                 // LaunchServices -g does not activate Firefox. Retry the
                 // guarded loader briefly if the user selects the opened tab;
@@ -154,7 +170,10 @@ fn manual(repo:&Path,target:&str,exe:&Path,log:&mut fs::File)->Result<()>{
                     for _ in 0..8{
                         std::thread::sleep(std::time::Duration::from_millis(500));
                         match ui_attempt().as_deref(){
-                            Some("installed")=>return report(log,"Firefox: verified temporary add-on loaded after opening the debugging tab."),
+                            Some("installed")=>{
+                                report(log,"Firefox UI reports the expected add-on and fingerprinted filename; independent live RDP verification remains unavailable.")?;
+                                return Err(err("Firefox UI installation reported; live source/version verification pending"));
+                            },
                             Some("background")=>continue,
                             _=>break,
                         }
