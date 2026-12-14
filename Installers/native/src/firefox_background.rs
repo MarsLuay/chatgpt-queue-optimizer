@@ -5,78 +5,255 @@
 //! expose TCP, force quit the browser, or create a browsing profile.
 use super::{err,Result};
 use serde_json::{json,Value};
-use std::{fs,io::{BufRead,BufReader,Write},os::unix::{fs::{FileTypeExt,MetadataExt},net::UnixStream},path::Path,time::Duration};
+use sha2::{Digest,Sha256};
+use std::{fs,io::{self,Read,Write,BufReader},os::unix::{fs::{FileTypeExt,MetadataExt},net::UnixStream},path::{Path,PathBuf},time::{Duration,Instant}};
 const MAX:usize=4*1024*1024;
-fn receive(reader:&mut impl BufRead)->Result<Value>{
+const HANDSHAKE:Duration=Duration::from_secs(90);
+const REQUEST:Duration=Duration::from_secs(45);
+
+#[derive(Debug)]
+struct DebuggerFailure{kind:&'static str,detail:String}
+impl std::fmt::Display for DebuggerFailure{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{write!(f,"{}: {}",self.kind,self.detail)}
+}
+impl std::error::Error for DebuggerFailure{}
+fn failure(kind:&'static str,detail:impl Into<String>)->Box<dyn std::error::Error>{
+    Box::new(DebuggerFailure{kind,detail:detail.into()})
+}
+pub(super) fn authorization_uncertain(error:&dyn std::error::Error)->bool{
+    error.downcast_ref::<DebuggerFailure>().is_some_and(|e|matches!(e.kind,"authorization-pending"|"authorization-or-disconnect"|"authorization-denied"))
+}
+fn timed_out(e:&io::Error)->bool{matches!(e.kind(),io::ErrorKind::WouldBlock|io::ErrorKind::TimedOut)}
+// Unlike read_exact with a socket timeout, keep already received bytes on
+// every EAGAIN/EINTR and enforce an absolute packet/request deadline.
+fn read_until(reader:&mut impl Read,mut bytes:&mut [u8],deadline:Instant)->io::Result<()>{
+    while !bytes.is_empty(){
+        if Instant::now()>=deadline{return Err(io::Error::new(io::ErrorKind::TimedOut,"Firefox packet deadline exceeded"));}
+        match reader.read(bytes){
+            Ok(0)=>return Err(io::Error::new(io::ErrorKind::UnexpectedEof,"Firefox closed the debugger connection")),
+            Ok(n)=>{let (_,rest)=bytes.split_at_mut(n);bytes=rest;}
+            Err(e) if timed_out(&e)||e.kind()==io::ErrorKind::Interrupted=>continue,
+            Err(e)=>return Err(e),
+        }
+    }
+    Ok(())
+}
+fn receive(reader:&mut impl Read,deadline:Instant)->Result<Value>{
     let mut header=Vec::new();
     loop{
-        let mut b=[0];reader.read_exact(&mut b)?;
+        let mut b=[0];read_until(reader,&mut b,deadline)?;
         if b[0]==b':'{break;}
-        if !b[0].is_ascii_digit()||header.len()>=8{return Err(err("Invalid Firefox debugger packet header"));}
+        if !b[0].is_ascii_digit()||header.len()>=8{return Err(failure("protocol-error","Invalid Firefox debugger packet header"));}
         header.push(b[0]);
     }
     let n=std::str::from_utf8(&header)?.parse::<usize>()?;
-    if n==0||n>MAX{return Err(err("Firefox debugger packet exceeds bound"));}
-    let mut body=vec![0;n];reader.read_exact(&mut body)?;
-    Ok(serde_json::from_slice(&body)?)
+    if n==0||n>MAX{return Err(failure("protocol-error","Firefox debugger packet exceeds bound"));}
+    let mut body=vec![0;n];read_until(reader,&mut body,deadline)?;
+    let value:Value=serde_json::from_slice(&body)?;
+    if !value.is_object(){return Err(failure("protocol-error","Expected Firefox RDP object"));}
+    Ok(value)
 }
-fn request(stream:&mut UnixStream,reader:&mut BufReader<UnixStream>,packet:Value,actor:&str)->Result<Value>{
-    let body=serde_json::to_vec(&packet)?;
-    write!(stream,"{}:",body.len())?;stream.write_all(&body)?;stream.flush()?;
-    for _ in 0..16{
-        let response=receive(reader)?;
-        if response["from"].as_str()!=Some(actor){continue;}
-        if response.get("error").is_some(){return Err(err("Firefox debugger rejected the requested add-on operation"));}
-        if response.get("type").is_some(){continue;}
-        return Ok(response);
+struct Session{stream:UnixStream,reader:BufReader<UnixStream>}
+impl Session{
+    fn request(&mut self,packet:Value,actor:&str,field:&str)->Result<Value>{
+        let body=serde_json::to_vec(&packet)?;
+        write!(self.stream,"{}:",body.len())?;
+        self.stream.write_all(&body)?;self.stream.flush()?;
+        let deadline=Instant::now()+REQUEST;
+        for _ in 0..256{
+            let response=receive(&mut self.reader,deadline)?;
+            if response["from"].as_str()!=Some(actor){continue;}
+            if let Some(code)=response["error"].as_str(){
+                // Do not echo browser-provided messages containing local paths.
+                let code=if code.len()<=64&&code.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_'){code}else{"unknown"};
+                return Err(failure("request-rejected",format!("Firefox rejected operation ({code})")));
+            }
+            if response.get("type").is_some(){continue;}
+            if response.get(field).is_some(){return Ok(response);}
+            return Err(failure("protocol-error",format!("Firefox response missing {field}")));
+        }
+        Err(failure("protocol-error","Too many unrelated Firefox debugger packets"))
     }
-    Err(err("No matching Firefox debugger response"))
+    fn addons(&mut self)->Result<Vec<Value>>{
+        let reply=self.request(json!({"to":"root","type":"listAddons","options":{"iconDataURL":false}}),"root","addons")?;
+        reply["addons"].as_array().cloned().ok_or_else(||failure("protocol-error","Firefox add-on inventory is not an array"))
+    }
 }
-pub(super) fn install(socket:&Path,xpi:&Path,id:&str)->Result<()>{
-    if !socket.is_absolute()||!xpi.is_absolute(){return Err(err("Absolute debugger socket and XPI paths required"));}
+fn socket_identity(socket:&Path)->Result<(u64,u64)>{
+    if !socket.is_absolute()||socket.canonicalize()?!=socket{return Err(failure("unsafe-socket","Debugger socket must be an absolute canonical path"));}
     let m=fs::symlink_metadata(socket)?;
     let parent=fs::symlink_metadata(socket.parent().ok_or_else(||err("Debugger socket directory required"))?)?;
     let uid=std::process::Command::new("/usr/bin/id").arg("-u").output()?;
     if !uid.status.success(){return Err(err("Cannot identify current debugger user"));}
     let uid=std::str::from_utf8(&uid.stdout)?.trim().parse::<u32>()?;
     if !m.file_type().is_socket()||m.uid()!=uid||!parent.is_dir()||parent.uid()!=uid||parent.mode()&0o077!=0{
-        return Err(err("Debugger socket must be owned by the current user in a private directory"));
+        return Err(failure("unsafe-socket","Debugger socket must be owned by the current user in a private directory"));
     }
-    let mut stream=UnixStream::connect(socket).map_err(|e|err(format!("Firefox debugger socket connection failed: {e}")))?;
-    // Firefox may wait for the user to approve its connection dialog before
-    // issuing the root greeting. Give that one connection time to settle;
-    // never reconnect to bypass a denied or unanswered authorization.
-    stream.set_read_timeout(Some(Duration::from_secs(60)))?;
+    Ok((m.dev(),m.ino()))
+}
+fn connect(socket:&Path)->Result<UnixStream>{
+    let identity=socket_identity(socket)?;
+    // Retry only failed connect calls: once connected, authorization may
+    // be pending and the same connection must be retained.
+    let deadline=Instant::now()+Duration::from_secs(8);
+    loop{
+        if socket_identity(socket)?!=identity{return Err(failure("stale-socket","Debugger socket was replaced; refusing another endpoint"));}
+        match UnixStream::connect(socket){
+            Ok(stream)=>{
+                if socket_identity(socket)?!=identity{return Err(failure("stale-socket","Debugger socket changed during connect"));}
+                return Ok(stream);
+            }
+            Err(e) if matches!(e.kind(),io::ErrorKind::ConnectionRefused|io::ErrorKind::Interrupted)&&Instant::now()<deadline=>{
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            Err(e)=>return Err(failure("socket-unreachable",format!("Firefox debugger connection failed: {e}"))),
+        }
+    }
+}
+#[cfg(target_os="macos")]
+fn peer_pid(stream:&UnixStream)->Result<u32>{
+    use std::os::fd::AsRawFd;
+    use std::ffi::{c_int,c_void};
+    extern "C"{fn getsockopt(fd:c_int,level:c_int,name:c_int,value:*mut c_void,len:*mut u32)->c_int;}
+    // Darwin SOL_LOCAL=0, LOCAL_PEERPID=2; socket credential, not a
+    // PID inferred from an endpoint name or a browser window.
+    let mut pid:c_int=0;let mut len=std::mem::size_of::<c_int>() as u32;
+    let result=unsafe{getsockopt(stream.as_raw_fd(),0,2,(&mut pid as *mut c_int).cast(),&mut len)};
+    if result!=0||len!=std::mem::size_of::<c_int>() as u32||pid<=1{return Err(failure("profile-unverified","Cannot verify debugger peer process"));}
+    Ok(pid as u32)
+}
+struct Artifact{version:String,digest:String}
+fn artifact(xpi:&Path,id:&str)->Result<Artifact>{
+    if !xpi.is_absolute()||xpi.canonicalize()?!=xpi{return Err(err("Absolute canonical XPI path required"));}
+    let m=fs::symlink_metadata(xpi)?;
+    if !m.is_file()||m.len()>256*1024*1024{return Err(err("Unsafe XPI file"));}
+    let bytes=fs::read(xpi)?;
+    let digest=format!("{:x}",Sha256::digest(&bytes));
+    let expected_name=format!("chatgpt-queue-optimizer-{digest}.xpi");
+    if xpi.file_name().and_then(|v|v.to_str())!=Some(expected_name.as_str()){return Err(err("XPI filename does not match packaged SHA-256"));}
+    let mut archive=zip::ZipArchive::new(io::Cursor::new(bytes))?;
+    let entry=archive.by_name("manifest.json")?;
+    if entry.size()>1024*1024{return Err(err("XPI manifest exceeds bound"));}
+    let manifest:Value=serde_json::from_reader(entry)?;
+    if manifest["browser_specific_settings"]["gecko"]["id"].as_str()!=Some(id){return Err(err("XPI identity mismatch"));}
+    let version=manifest["version"].as_str().filter(|s|!s.is_empty()).ok_or_else(||err("XPI version missing"))?.to_owned();
+    Ok(Artifact{version,digest})
+}
+fn file_uri(uri:&str)->Option<PathBuf>{
+    let raw=uri.strip_prefix("file://")?;
+    if !raw.starts_with('/')||raw.contains(['?','#']){return None;}
+    let raw=raw.as_bytes();let mut decoded=Vec::with_capacity(raw.len());let mut i=0;
+    while i<raw.len(){
+        if raw[i]==b'%'{
+            let code=std::str::from_utf8(raw.get(i+1..i+3)?).ok()?;
+            decoded.push(u8::from_str_radix(code,16).ok()?);i+=3;
+        }else{decoded.push(raw[i]);i+=1;}
+    }
+    if decoded.contains(&0){return None;}
+    Some(PathBuf::from(String::from_utf8(decoded).ok()?))
+}
+fn matches_addon(addons:&[Value],xpi:&Path,id:&str,expected:&Artifact)->Result<bool>{
+    let mut found=addons.iter().filter(|a|a["id"].as_str()==Some(id));
+    let Some(addon)=found.next()else{return Ok(false);};
+    if found.next().is_some(){return Err(failure("identity-unverified","Ambiguous installed add-on identity"));}
+    if addon["temporarilyInstalled"]!=true{return Ok(false);}
+    let Some(source)=addon["url"].as_str().and_then(file_uri)else{return Ok(false);};
+    if source.canonicalize().ok().as_deref()!=Some(xpi){return Ok(false);}
+    // Current Firefox listAddons descriptors expose the source URL, but
+    // not necessarily a version. Verify the referenced actual XPI bytes
+    // and manifest; reject a conflicting version if the actor supplies it.
+    if addon["version"].as_str().is_some_and(|v|v!=expected.version){return Ok(false);}
+    let actual=artifact(xpi,id)?;
+    Ok(actual.version==expected.version&&actual.digest==expected.digest&&addon["debuggable"]!=false)
+}
+fn install_verified(socket:&Path,xpi:&Path,id:&str,verify_peer:impl Fn(&UnixStream)->Result<()>,mut report:impl FnMut(&str)->Result<()>)->Result<()>{
+    let expected=artifact(xpi,id)?;
+    let stream=connect(socket)?;
+    verify_peer(&stream)?;
+    stream.set_read_timeout(Some(Duration::from_secs(1)))?;
     stream.set_write_timeout(Some(Duration::from_secs(4)))?;
-    let mut reader=BufReader::new(stream.try_clone()?);
-    let greeting=receive(&mut reader).map_err(|e|err(format!("Firefox debugger root greeting unavailable: {e}; approve the browser connection prompt if shown")))?;
-    if greeting["from"]!="root"{return Err(err("Not a Firefox RDP root greeting"));}
-    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
-    let root=request(&mut stream,&mut reader,json!({"to":"root","type":"getRoot"}),"root")
-        .map_err(|e|err(format!("Firefox debugger getRoot failed: {e}")))?;
-    let actor=root["addonsActor"].as_str().filter(|s|!s.is_empty()).ok_or_else(||err("Firefox debugger has no add-ons actor"))?;
+    let mut session=Session{reader:BufReader::new(stream.try_clone()?),stream};
+    report("Firefox: debugger socket connected; awaiting authorized root greeting on the same connection.")?;
+    let greeting=receive(&mut session.reader,Instant::now()+HANDSHAKE).map_err(|e|{
+        if let Some(io)=e.downcast_ref::<io::Error>(){
+            if timed_out(io){return failure("authorization-pending","No root greeting before deadline; approve the Firefox connection prompt if shown. No reconnect or restart attempted.");}
+            if matches!(io.kind(),io::ErrorKind::UnexpectedEof|io::ErrorKind::ConnectionReset|io::ErrorKind::BrokenPipe){return failure("authorization-or-disconnect","Firefox closed the connection before the root greeting; authorization may have been declined. No automatic retry.");}
+        }
+        failure("protocol-error",format!("Invalid Firefox root greeting: {e}"))
+    })?;
+    if greeting.get("error").is_some(){return Err(failure("authorization-denied","Firefox returned an error before the root greeting"));}
+    if greeting["from"]!="root"||greeting["applicationType"]!="browser"||!greeting["traits"].is_object(){return Err(failure("protocol-error","Not a Firefox browser RDP root greeting"));}
+    verify_peer(&session.stream)?;
+    let root=session.request(json!({"to":"root","type":"getRoot"}),"root","addonsActor")?;
+    let actor=root["addonsActor"].as_str().filter(|s|!s.is_empty()).ok_or_else(||failure("protocol-error","Firefox debugger has no add-ons actor"))?.to_owned();
+    let current=session.addons()?;
+    report("Firefox: authorized root and add-on inventory responsive.")?;
+    if matches_addon(&current,xpi,id,&expected)?{
+        return report(&format!("Firefox: already active temporary add-on {id} v{} (XPI SHA-256 {}); no reinstall.",expected.version,expected.digest));
+    }
     let path=xpi.to_str().ok_or_else(||err("Firefox XPI path is not UTF-8"))?;
-    let reply=request(&mut stream,&mut reader,json!({"to":actor,"type":"installTemporaryAddon","addonPath":path,"openDevTools":false}),actor)
-        .map_err(|e|err(format!("Firefox debugger temporary add-on request failed: {e}")))?;
-    if reply["addon"]["id"].as_str()!=Some(id){return Err(err("Firefox temporary add-on identity not verified"));}
-    Ok(())
+    verify_peer(&session.stream)?;
+    let packet=json!({"to":actor,"type":"installTemporaryAddon","addonPath":path,"openDevTools":false});
+    let mut result=session.request(packet.clone(),&actor,"addon");
+    // Retry at most once only after an explicit transient rejection.
+    // A timeout/disconnect is ambiguous: never replay a mutation blindly.
+    if result.as_ref().err().and_then(|e|e.downcast_ref::<DebuggerFailure>()).is_some_and(|e|
+        e.kind=="request-rejected"&&["(busy)","(temporarilyUnavailable)","(notReady)"].iter().any(|code|e.detail.ends_with(code))){
+        std::thread::sleep(Duration::from_millis(500));
+        verify_peer(&session.stream)?;
+        if matches_addon(&session.addons()?,xpi,id,&expected)?{
+            return report(&format!("Firefox: verified temporary add-on {id} v{} (XPI SHA-256 {}).",expected.version,expected.digest));
+        }
+        result=session.request(packet,&actor,"addon");
+    }
+    let reply=result?;
+    if reply["addon"]["id"].as_str()!=Some(id){return Err(failure("identity-unverified","Firefox temporary add-on reply identity mismatch"));}
+    for _ in 0..8{
+        verify_peer(&session.stream)?;
+        if matches_addon(&session.addons()?,xpi,id,&expected)?{
+            return report(&format!("Firefox: verified live temporary add-on {id} v{} (XPI SHA-256 {}).",expected.version,expected.digest));
+        }
+        std::thread::sleep(Duration::from_millis(400));
+    }
+    Err(failure("identity-unverified","Firefox acknowledged installation but live temporary add-on source/version could not be verified"))
+}
+#[cfg(not(target_os="macos"))]
+pub(super) fn install(socket:&Path,xpi:&Path,id:&str,report:impl FnMut(&str)->Result<()>)->Result<()>{
+    install_verified(socket,xpi,id,|_|Ok(()),report)
 }
 #[cfg(test)]
 mod tests{
     use super::*;
     #[test]fn bounded_rdp_packets(){
         let body=br#"{"from":"root"}"#;
-        let mut input=std::io::Cursor::new([format!("{}:",body.len()).as_bytes(),body].concat());
-        assert_eq!(receive(&mut input).unwrap()["from"],"root");
-        assert!(receive(&mut std::io::Cursor::new(b"99999999:")).is_err());
-        assert!(receive(&mut std::io::Cursor::new(b"bad:")).is_err());
+        let mut input=io::Cursor::new([format!("{}:",body.len()).as_bytes(),body].concat());
+        assert_eq!(receive(&mut input,Instant::now()+REQUEST).unwrap()["from"],"root");
+        assert!(receive(&mut io::Cursor::new(b"99999999:"),Instant::now()+REQUEST).is_err());
+        assert!(receive(&mut io::Cursor::new(b"bad:"),Instant::now()+REQUEST).is_err());
+    }
+    #[test]fn partial_frames_survive_temporary_read_errors(){
+        struct Fragment{data:io::Cursor<Vec<u8>>,pause:bool}
+        impl Read for Fragment{fn read(&mut self,out:&mut [u8])->io::Result<usize>{
+            self.pause=!self.pause;
+            if self.pause{return Err(io::Error::from(io::ErrorKind::WouldBlock));}
+            let n=out.len().min(1);self.data.read(&mut out[..n])
+        }}
+        let body=br#"{"from":"root"}"#;
+        let mut reader=Fragment{data:io::Cursor::new([format!("{}:",body.len()).as_bytes(),body].concat()),pause:false};
+        assert_eq!(receive(&mut reader,Instant::now()+REQUEST).unwrap()["from"],"root");
+    }
+    #[test]fn only_local_file_urls_are_accepted(){
+        assert_eq!(file_uri("file:///private/a%20b.xpi"),Some(PathBuf::from("/private/a b.xpi")));
+        assert!(file_uri("file://remote/a.xpi").is_none());
+        assert!(file_uri("file:///bad%00.xpi").is_none());
+        assert!(file_uri("https://example.com/a.xpi").is_none());
     }
 }
 
 #[cfg(target_os="macos")]
 mod startup {
     use super::*;
-    use std::{collections::BTreeSet,os::unix::fs::PermissionsExt,path::PathBuf,process::{Command,Stdio},thread,time::Instant};
+    use std::{collections::BTreeSet,os::unix::fs::PermissionsExt,process::{Command,Stdio},thread};
     // Only the selected exact application bundle may be inspected or asked
     // to terminate. NSRunningApplication.terminate is a graceful request.
     const APP_CONTROL:&str=r#"
@@ -305,6 +482,53 @@ function run(argv) {
     fn debugger_args<'a>(profile:&'a Path,socket:&'a Path)->[&'a std::ffi::OsStr;4]{
         [std::ffi::OsStr::new("--profile"),profile.as_os_str(),std::ffi::OsStr::new("--start-debugger-server"),socket.as_os_str()]
     }
+    fn verify_owner(stream:&UnixStream,bundle:&Path,exe:&Path,pid:u32,profile:&Path)->Result<()>{
+        if peer_pid(stream)?!=pid||!running(bundle,exe)?.contains(&pid)||active_profile(pid)?!=profile{
+            return Err(failure("profile-mismatch","Debugger peer does not own the selected Firefox profile"));
+        }
+        Ok(())
+    }
+    pub(super) fn existing(exe:&Path,bundle:&Path,socket:&Path,xpi:&Path,id:&str,mut report:impl FnMut(&str)->Result<()>)->Result<()>{
+        let bundle=bundle.canonicalize()?;let exe=exe.canonicalize()?;
+        let (pid,profile)=select_owner(&running(&bundle,&exe)?)?;
+        report_signed(&profile,id,xpi,&mut report)?;
+        install_verified(socket,xpi,id,|stream|verify_owner(stream,&bundle,&exe,pid,&profile),report)
+    }
+    // Independent signed state is inspected before the same-ID temporary
+    // add-on can shadow it. Browser-owned metadata is read, never edited.
+    fn report_signed(profile:&Path,id:&str,local_xpi:&Path,report:&mut impl FnMut(&str)->Result<()>)->Result<()>{
+        let inspect=(||->Result<String>{
+            let path=profile.join("extensions.json");
+            let meta=fs::symlink_metadata(&path)?;
+            if !meta.is_file()||meta.len()>16*1024*1024{return Err(err("Unsafe Firefox add-on metadata"));}
+            let data:Value=serde_json::from_slice(&fs::read(path)?)?;
+            let addons=data["addons"].as_array().ok_or_else(||err("Firefox add-on metadata missing"))?;
+            let signed:Vec<_>=addons.iter().filter(|a|a["id"].as_str()==Some(id)&&a["temporarilyInstalled"]!=true&&a["location"]=="app-profile"&&a["signedState"].as_i64().is_some_and(|v|v>=2)).collect();
+            if signed.len()!=1{return Ok("Firefox signed lane: no unique signed profile add-on verified; normal AMO deployment remains independent.".into());}
+            let addon=signed[0];
+            let installed=profile.join("extensions").join(format!("{id}.xpi"));
+            let expected=source_receipt(local_xpi,id)?;
+            let actual=source_receipt(&installed,id)?;
+            if addon["version"].as_str()!=Some(actual.0.as_str()){return Err(err("Signed add-on version does not match profile metadata"));}
+            let state=if addon["active"]==true{"active"}else{"not active"};
+            let source=match (actual.1,expected.1){(Some(a),Some(b)) if a==b=>"source receipt matches local package",(Some(_),Some(_))=>"source receipt differs",_=>"source receipt unavailable"};
+            Ok(format!("Firefox signed lane: profile metadata reports signed v{} ({state}); {source}. Signature trust remains Firefox-owned.",actual.0))
+        })();
+        match inspect{Ok(message)=>report(&message),Err(_)=>report("Firefox signed lane: installed version/source not verified; unsigned deployment remains independent.")}
+    }
+    fn source_receipt(path:&Path,id:&str)->Result<(String,Option<String>)>{
+        let meta=fs::symlink_metadata(path)?;
+        if !meta.is_file()||meta.len()>256*1024*1024{return Err(err("Unsafe Firefox archive"));}
+        let mut archive=zip::ZipArchive::new(fs::File::open(path)?)?;
+        let manifest:Value={let entry=archive.by_name("manifest.json")?;if entry.size()>1024*1024{return Err(err("Manifest exceeds bound"));}serde_json::from_reader(entry)?};
+        if manifest["browser_specific_settings"]["gecko"]["id"].as_str()!=Some(id){return Err(err("Firefox archive identity mismatch"));}
+        let version=manifest["version"].as_str().ok_or_else(||err("Firefox archive version missing"))?.to_owned();
+        let receipt=match archive.by_name(".cpo-source.json"){
+            Ok(entry) if entry.size()<=4096=>{let value:Value=serde_json::from_reader(entry)?;value["source_hash"].as_str().filter(|s|s.len()==64&&s.bytes().all(|b|b.is_ascii_hexdigit())).map(str::to_owned)},
+            _=>None,
+        };
+        Ok((version,receipt))
+    }
     pub(super) fn run(exe:&Path,bundle:&Path,xpi:&Path,id:&str,mut report:impl FnMut(&str)->Result<()>)->Result<()>{
         let bundle=bundle.canonicalize()?;
         let exe=exe.canonicalize()?;
@@ -313,6 +537,7 @@ function run(argv) {
         if initial.is_empty(){return Err(err("No running Firefox session to identify; use the normal-profile UI fallback"));}
         let (pid,profile)=select_owner(&initial)?;
         report(&format!("Firefox: selected verified profile owner PID {pid} from {} unique browser candidates.",initial.len()))?;
+        report_signed(&profile,id,xpi,&mut report)?;
         let private=PrivateSocket::new()?;
         let socket=private.path();
         report("Firefox: requesting debugger startup in the current profile using a private Unix socket.")?;
@@ -325,10 +550,10 @@ function run(argv) {
         if ready{
             // An existing listener may be asking for authorization. Never
             // restart to bypass a rejected or unanswered connection prompt.
-            return install(&socket,xpi,id);
+            return install_verified(&socket,xpi,id,|stream|verify_owner(stream,&bundle,&exe,pid,&profile),report);
         }
-        if std::env::var_os("CPO_FIREFOX_NO_RESTART").is_some(){
-            return Err(err("Debugger not started; restart fallback disabled"));
+        if std::env::var_os("CPO_FIREFOX_NO_RESTART").is_some()||std::env::var("CPO_FIREFOX_ALLOW_RESTART").as_deref()!=Ok("1"){
+            return Err(err("Debugger not started; preserving the running browser session (restart requires CPO_FIREFOX_ALLOW_RESTART=1)"));
         }
         // Do not quit while the original command is still waiting on the
         // profile lock: it could acquire the lock during shutdown and race
@@ -407,7 +632,14 @@ function run(argv) {
         if !wait_socket(&socket,45){
             return Err(err("Firefox reopened with debugger preferences enabled but no private listener appeared; check Firefox policy or user.js overrides"));
         }
-        install(&socket,xpi,id)
+        let deadline=Instant::now()+Duration::from_secs(20);
+        let new_pid=loop{
+            let live=running(&bundle,&exe)?;
+            if let Some((owner,actual))=select_owner(&live).ok(){if actual==profile&&!remaining.contains(&owner){break owner;}}
+            if Instant::now()>=deadline{return Err(failure("profile-unverified","Reopened profile owner not verified"));}
+            thread::sleep(Duration::from_millis(250));
+        };
+        install_verified(&socket,xpi,id,|stream|verify_owner(stream,&bundle,&exe,new_pid,&profile),report)
     }
     #[cfg(test)]
     mod tests{
@@ -449,4 +681,9 @@ function run(argv) {
 #[cfg(target_os="macos")]
 pub(super) fn start_or_restart(exe:&Path,bundle:&Path,xpi:&Path,id:&str,report:impl FnMut(&str)->Result<()>)->Result<()>{
     startup::run(exe,bundle,xpi,id,report)
+}
+
+#[cfg(target_os="macos")]
+pub(super) fn install_existing(exe:&Path,bundle:&Path,socket:&Path,xpi:&Path,id:&str,report:impl FnMut(&str)->Result<()>)->Result<()>{
+    startup::existing(exe,bundle,socket,xpi,id,report)
 }
