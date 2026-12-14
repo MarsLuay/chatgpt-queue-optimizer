@@ -144,3 +144,23 @@ fn upload_settlement_preserves_local_and_remote_outcomes(){
     assert!(finish_upload(true,false,true,||panic!("credentials for local-only"),|_|panic!("local-only submitted")).is_err());
     assert!(finish_upload(false,false,false,||Err(err("missing credentials")),|_|panic!("submitted without credentials")).is_err());
 }
+
+#[test]
+fn external_release_snapshot_copies_only_tracked_sources(){
+    let f=Fixture::new();
+    fs::write(f.root.join("package-lock.json"),"{}").unwrap();
+    fs::create_dir(f.root.join("test")).unwrap();
+    fs::write(f.root.join("test/check.js"),"// tracked test").unwrap();
+    checked(Command::new("git").current_dir(&f.root).args(["add","package-lock.json","test/check.js"])).unwrap();
+    fs::write(f.root.join("optimizer_core.wasm"),b"stale local artifact").unwrap();
+    fs::write(f.root.join("private.local"),b"not tracked").unwrap();
+    let stage=f.root.parent().unwrap().join("validation");
+    fs::create_dir(&stage).unwrap();
+    copy_release_sources(&f.root,&stage).unwrap();
+    assert_eq!(fs::read(stage.join("test/check.js")).unwrap(),b"// tracked test");
+    assert!(stage.join("manifest.json").is_file());
+    assert!(stage.join("package-lock.json").is_file());
+    for name in [".git","optimizer_core.wasm","private.local"]{
+        assert!(!stage.join(name).exists(),"{name} must not be copied");
+    }
+}
