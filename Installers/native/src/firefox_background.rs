@@ -20,6 +20,7 @@ impl std::error::Error for DebuggerFailure{}
 fn failure(kind:&'static str,detail:impl Into<String>)->Box<dyn std::error::Error>{
     Box::new(DebuggerFailure{kind,detail:detail.into()})
 }
+#[cfg(target_os="macos")]
 pub(super) fn authorization_uncertain(error:&dyn std::error::Error)->bool{
     error.downcast_ref::<DebuggerFailure>().is_some_and(|e|matches!(e.kind,"authorization-pending"|"authorization-or-disconnect"|"authorization-denied"))
 }
@@ -75,7 +76,7 @@ impl Session{
         Err(failure("protocol-error","Too many unrelated Firefox debugger packets"))
     }
     fn addons(&mut self)->Result<Vec<Value>>{
-        let reply=self.request(json!({"to":"root","type":"listAddons","options":{"iconDataURL":false}}),"root","addons")?;
+        let reply=self.request(json!({"to":"root","type":"listAddons","iconDataURL":false}),"root","addons")?;
         reply["addons"].as_array().cloned().ok_or_else(||failure("protocol-error","Firefox add-on inventory is not an array"))
     }
 }
@@ -122,7 +123,58 @@ fn peer_pid(stream:&UnixStream)->Result<u32>{
     if result!=0||len!=std::mem::size_of::<c_int>() as u32||pid<=1{return Err(failure("profile-unverified","Cannot verify debugger peer process"));}
     Ok(pid as u32)
 }
-struct Artifact{version:String,digest:String}
+struct Artifact{version:String,digest:String,source_hash:String}
+struct ArchiveIdentity{version:String,source_hash:String,receipt:Option<String>}
+// Match the packager's deterministic tree fingerprint. AMO's META-INF
+// signature files are not part of our source payload; all other bytes are.
+fn archive_identity<R:Read+io::Seek>(archive:&mut zip::ZipArchive<R>,id:&str,signed:bool)->Result<ArchiveIdentity>{
+    let manifest:Value={
+        let entry=archive.by_name("manifest.json")?;
+        if entry.size()>1024*1024{return Err(err("XPI manifest exceeds bound"));}
+        serde_json::from_reader(entry)?
+    };
+    if manifest["browser_specific_settings"]["gecko"]["id"].as_str()!=Some(id){return Err(err("XPI identity mismatch"));}
+    let version=manifest["version"].as_str().filter(|s|!s.is_empty()).ok_or_else(||err("XPI version missing"))?.to_owned();
+    let receipt=match archive.by_name(".cpo-source.json"){
+        Ok(entry) if entry.size()<=4096=>{
+            let value:Value=serde_json::from_reader(entry)?;
+            value["source_hash"].as_str().filter(|s|s.len()==64&&s.bytes().all(|b|b.is_ascii_hexdigit())).map(str::to_owned)
+        }
+        _=>None,
+    };
+    let mut files=Vec::new();let mut names=std::collections::BTreeSet::new();let mut total=0u64;
+    if archive.len()>20000{return Err(err("XPI contains too many entries"));}
+    for i in 0..archive.len(){
+        let entry=archive.by_index(i)?;
+        if entry.is_dir(){continue;}
+        let name=entry.name().to_owned();
+        if name.contains('\\')||name.split('/').any(|part|part.is_empty()||part=="."||part=="..")||!names.insert(name.clone()){
+            return Err(err("Invalid or duplicate XPI entry"));
+        }
+        if (signed&&name.starts_with("META-INF/"))||name.rsplit('/').next()==Some(".cpo-source.json"){continue;}
+        total=total.checked_add(entry.size()).ok_or_else(||err("XPI size overflow"))?;
+        if total>512*1024*1024{return Err(err("XPI expanded payload exceeds bound"));}
+        files.push((name,i));
+    }
+    files.sort_by(|a,b|a.0.split('/').cmp(b.0.split('/')));
+    let mut hash=Sha256::new();
+    for (name,i) in files{
+        let entry=archive.by_index(i)?;
+        let size=entry.size();
+        let mut bytes=Vec::new();
+        entry.take(size+1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64!=size{return Err(err("XPI entry size changed"));}
+        if name=="manifest.json"{
+            let mut value:Value=serde_json::from_slice(&bytes)?;
+            value["version"]=json!("0.0.0");
+            bytes=serde_json::to_vec(&value)?;
+        }
+        hash.update((name.len() as u64).to_le_bytes());hash.update(name.as_bytes());
+        hash.update((bytes.len() as u64).to_le_bytes());hash.update(&bytes);
+    }
+    let source_hash=format!("{:x}",hash.finalize());
+    Ok(ArchiveIdentity{version,source_hash,receipt})
+}
 fn artifact(xpi:&Path,id:&str)->Result<Artifact>{
     if !xpi.is_absolute()||xpi.canonicalize()?!=xpi{return Err(err("Absolute canonical XPI path required"));}
     let m=fs::symlink_metadata(xpi)?;
@@ -132,12 +184,11 @@ fn artifact(xpi:&Path,id:&str)->Result<Artifact>{
     let expected_name=format!("chatgpt-queue-optimizer-{digest}.xpi");
     if xpi.file_name().and_then(|v|v.to_str())!=Some(expected_name.as_str()){return Err(err("XPI filename does not match packaged SHA-256"));}
     let mut archive=zip::ZipArchive::new(io::Cursor::new(bytes))?;
-    let entry=archive.by_name("manifest.json")?;
-    if entry.size()>1024*1024{return Err(err("XPI manifest exceeds bound"));}
-    let manifest:Value=serde_json::from_reader(entry)?;
-    if manifest["browser_specific_settings"]["gecko"]["id"].as_str()!=Some(id){return Err(err("XPI identity mismatch"));}
-    let version=manifest["version"].as_str().filter(|s|!s.is_empty()).ok_or_else(||err("XPI version missing"))?.to_owned();
-    Ok(Artifact{version,digest})
+    let identity=archive_identity(&mut archive,id,false)?;
+    if identity.receipt.as_deref()!=Some(identity.source_hash.as_str()){
+        return Err(err("XPI payload does not match the packaged source fingerprint"));
+    }
+    Ok(Artifact{version:identity.version,digest,source_hash:identity.source_hash})
 }
 fn file_uri(uri:&str)->Option<PathBuf>{
     let raw=uri.strip_prefix("file://")?;
@@ -164,7 +215,7 @@ fn matches_addon(addons:&[Value],xpi:&Path,id:&str,expected:&Artifact)->Result<b
     // and manifest; reject a conflicting version if the actor supplies it.
     if addon["version"].as_str().is_some_and(|v|v!=expected.version){return Ok(false);}
     let actual=artifact(xpi,id)?;
-    Ok(actual.version==expected.version&&actual.digest==expected.digest&&addon["debuggable"]!=false)
+    Ok(actual.version==expected.version&&actual.digest==expected.digest&&actual.source_hash==expected.source_hash&&addon["debuggable"]!=false)
 }
 fn install_verified(socket:&Path,xpi:&Path,id:&str,verify_peer:impl Fn(&UnixStream)->Result<()>,mut report:impl FnMut(&str)->Result<()>)->Result<()>{
     let expected=artifact(xpi,id)?;
@@ -189,7 +240,7 @@ fn install_verified(socket:&Path,xpi:&Path,id:&str,verify_peer:impl Fn(&UnixStre
     let current=session.addons()?;
     report("Firefox: authorized root and add-on inventory responsive.")?;
     if matches_addon(&current,xpi,id,&expected)?{
-        return report(&format!("Firefox: already active temporary add-on {id} v{} (XPI SHA-256 {}); no reinstall.",expected.version,expected.digest));
+        return report(&format!("Firefox: already active temporary add-on {id} v{} (XPI SHA-256 {}; source SHA-256 {}); no reinstall.",expected.version,expected.digest,expected.source_hash));
     }
     let path=xpi.to_str().ok_or_else(||err("Firefox XPI path is not UTF-8"))?;
     verify_peer(&session.stream)?;
@@ -202,7 +253,7 @@ fn install_verified(socket:&Path,xpi:&Path,id:&str,verify_peer:impl Fn(&UnixStre
         std::thread::sleep(Duration::from_millis(500));
         verify_peer(&session.stream)?;
         if matches_addon(&session.addons()?,xpi,id,&expected)?{
-            return report(&format!("Firefox: verified temporary add-on {id} v{} (XPI SHA-256 {}).",expected.version,expected.digest));
+            return report(&format!("Firefox: verified temporary add-on {id} v{} (XPI SHA-256 {}; source SHA-256 {}).",expected.version,expected.digest,expected.source_hash));
         }
         result=session.request(packet,&actor,"addon");
     }
@@ -211,7 +262,7 @@ fn install_verified(socket:&Path,xpi:&Path,id:&str,verify_peer:impl Fn(&UnixStre
     for _ in 0..8{
         verify_peer(&session.stream)?;
         if matches_addon(&session.addons()?,xpi,id,&expected)?{
-            return report(&format!("Firefox: verified live temporary add-on {id} v{} (XPI SHA-256 {}).",expected.version,expected.digest));
+            return report(&format!("Firefox: verified live temporary add-on {id} v{} (XPI SHA-256 {}; source SHA-256 {}).",expected.version,expected.digest,expected.source_hash));
         }
         std::thread::sleep(Duration::from_millis(400));
     }
@@ -241,6 +292,26 @@ mod tests{
         let body=br#"{"from":"root"}"#;
         let mut reader=Fragment{data:io::Cursor::new([format!("{}:",body.len()).as_bytes(),body].concat()),pause:false};
         assert_eq!(receive(&mut reader,Instant::now()+REQUEST).unwrap()["from"],"root");
+    }
+    #[test]fn source_fingerprint_matches_packager_and_ignores_signatures(){
+        fn archive(signed:bool,version:&str)->Vec<u8>{
+            let mut writer=zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+            let options=zip::write::FileOptions::default();
+            for (name,body) in [
+                ("manifest.json",serde_json::to_vec(&json!({"version":version,"browser_specific_settings":{"gecko":{"id":"test@cpo"}}})).unwrap()),
+                ("a/x.js",b"one".to_vec()),("a.txt",b"two".to_vec())
+            ]{
+                writer.start_file(name,options).unwrap();writer.write_all(&body).unwrap();
+            }
+            if signed{writer.start_file("META-INF/signature",options).unwrap();writer.write_all(b"signature").unwrap();}
+            writer.finish().unwrap().into_inner()
+        }
+        let mut a=zip::ZipArchive::new(io::Cursor::new(archive(false,"1.0"))).unwrap();
+        let mut b=zip::ZipArchive::new(io::Cursor::new(archive(true,"1.1"))).unwrap();
+        let a=archive_identity(&mut a,"test@cpo",false).unwrap();
+        let b=archive_identity(&mut b,"test@cpo",true).unwrap();
+        assert_eq!(a.source_hash,b.source_hash);
+        assert_ne!(a.version,b.version);
     }
     #[test]fn only_local_file_urls_are_accepted(){
         assert_eq!(file_uri("file:///private/a%20b.xpi"),Some(PathBuf::from("/private/a b.xpi")));
@@ -507,27 +578,19 @@ function run(argv) {
             if signed.len()!=1{return Ok("Firefox signed lane: no unique signed profile add-on verified; normal AMO deployment remains independent.".into());}
             let addon=signed[0];
             let installed=profile.join("extensions").join(format!("{id}.xpi"));
-            let expected=source_receipt(local_xpi,id)?;
-            let actual=source_receipt(&installed,id)?;
-            if addon["version"].as_str()!=Some(actual.0.as_str()){return Err(err("Signed add-on version does not match profile metadata"));}
+            if installed.canonicalize()?!=installed{return Err(err("Signed add-on archive resolves outside selected profile"));}
+            let expected=artifact(local_xpi,id)?;
+            let archive_meta=fs::symlink_metadata(&installed)?;
+            if !archive_meta.is_file()||archive_meta.len()>256*1024*1024{return Err(err("Unsafe signed Firefox archive"));}
+            let mut archive=zip::ZipArchive::new(fs::File::open(&installed)?)?;
+            let actual=archive_identity(&mut archive,id,true)?;
+            if addon["version"].as_str()!=Some(actual.version.as_str()){return Err(err("Signed add-on version does not match profile metadata"));}
             let state=if addon["active"]==true{"active"}else{"not active"};
-            let source=match (actual.1,expected.1){(Some(a),Some(b)) if a==b=>"source receipt matches local package",(Some(_),Some(_))=>"source receipt differs",_=>"source receipt unavailable"};
-            Ok(format!("Firefox signed lane: profile metadata reports signed v{} ({state}); {source}. Signature trust remains Firefox-owned.",actual.0))
+            let receipt=if actual.receipt.as_deref()==Some(actual.source_hash.as_str()){"receipt verified"}else{"receipt missing or differs from payload"};
+            let source=if actual.source_hash==expected.source_hash{"source payload matches local package"}else{"source payload differs from local package"};
+            Ok(format!("Firefox signed lane: profile metadata reports signed v{} ({state}); {source}; {receipt}. Source SHA-256 {}. Signature trust remains Firefox-owned.",actual.version,actual.source_hash))
         })();
         match inspect{Ok(message)=>report(&message),Err(_)=>report("Firefox signed lane: installed version/source not verified; unsigned deployment remains independent.")}
-    }
-    fn source_receipt(path:&Path,id:&str)->Result<(String,Option<String>)>{
-        let meta=fs::symlink_metadata(path)?;
-        if !meta.is_file()||meta.len()>256*1024*1024{return Err(err("Unsafe Firefox archive"));}
-        let mut archive=zip::ZipArchive::new(fs::File::open(path)?)?;
-        let manifest:Value={let entry=archive.by_name("manifest.json")?;if entry.size()>1024*1024{return Err(err("Manifest exceeds bound"));}serde_json::from_reader(entry)?};
-        if manifest["browser_specific_settings"]["gecko"]["id"].as_str()!=Some(id){return Err(err("Firefox archive identity mismatch"));}
-        let version=manifest["version"].as_str().ok_or_else(||err("Firefox archive version missing"))?.to_owned();
-        let receipt=match archive.by_name(".cpo-source.json"){
-            Ok(entry) if entry.size()<=4096=>{let value:Value=serde_json::from_reader(entry)?;value["source_hash"].as_str().filter(|s|s.len()==64&&s.bytes().all(|b|b.is_ascii_hexdigit())).map(str::to_owned)},
-            _=>None,
-        };
-        Ok((version,receipt))
     }
     pub(super) fn run(exe:&Path,bundle:&Path,xpi:&Path,id:&str,mut report:impl FnMut(&str)->Result<()>)->Result<()>{
         let bundle=bundle.canonicalize()?;
