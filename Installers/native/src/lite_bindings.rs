@@ -363,13 +363,13 @@ const HOST: &str = r####"(() => {
                 info.textContent = 'The ChatGPT tab changed while usage was loading. Refresh and try again.';
                 return;
             }
-            const candidates = [
+            const usageWindows = [
                 normalizeUsageWindow(result.primary, '5-hour window'),
                 normalizeUsageWindow(result.secondary, 'Weekly window')
             ].filter(Boolean);
-            const fiveHour = candidates.find(window => window.windowSeconds != null
+            const fiveHour = usageWindows.find(window => window.windowSeconds != null
                 ? window.windowSeconds < 172800 : window.label !== 'Weekly window') || null;
-            const weekly = candidates.find(window => window.windowSeconds != null
+            const weekly = usageWindows.find(window => window.windowSeconds != null
                 ? window.windowSeconds >= 172800 : window.label === 'Weekly window') || null;
             host.appendChild(createUsageCard('5-hour window', fiveHour));
             host.appendChild(createUsageCard('Weekly window', weekly));
@@ -536,10 +536,14 @@ const HOST: &str = r####"(() => {
     }
 
     async function initialize() {
+        status('Loading ChatGPT Lite…');
+        if (!engine || !globalThis.CpoBrowserApi) throw new Error('Required extension scripts unavailable. Reinstall or reload the extension.');
         if (!await engine.load()) throw new Error('Required Rust queue engine unavailable.');
-        applyPreference(await engine.readExtensionPreference());
+        const preference = await engine.readExtensionPreference();
         await refreshAccounts();
+        applyPreference(preference);
         await render();
+        if (enabled) status('');
         el('home').onclick = () => run(async () => { await createTab('https://chatgpt.com/',true,account.value); status('Opened ChatGPT. Refresh usage after the page loads.'); });
         el('refresh').onclick = () => run(importHistory);
         el('open').onclick = () => run(async () => { await openConversation(true); await renderUsage(); });
