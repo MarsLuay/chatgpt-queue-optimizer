@@ -90,6 +90,26 @@ fn targets(browser:&str,options:&Options)->Result<Vec<&'static str>>{
     if out.is_empty(){return Err(err("No browser selected"));}Ok(out)
 }
 fn report(log:&mut fs::File,message:&str)->Result<()>{println!("{message}");writeln!(log,"[{0}] {message}",stamp())?;log.flush()?;Ok(())}
+// Signed installation is an independent, browser-owned route. In a
+// managed ObsidianNotes installation the existing signed AMO policy is
+// handled by the dependency installer. Standalone users can explicitly
+// open the official listing; that is not proof of installation.
+fn signed_firefox_route(exe:&Path,log:&mut fs::File)->Result<()>{
+    const AMO:&str="https://addons.mozilla.org/firefox/addon/chatgpt-queue-optimizer/";
+    report(log,&format!("Firefox signed deployment: use existing managed AMO policy or approve the official signed release at {AMO}."))?;
+    if env::var("CPO_FIREFOX_OPEN_AMO").as_deref()!=Ok("1"){
+        return report(log,"Firefox signed deployment: no new tab requested; signed approval remains browser-owned and independent of temporary installation.");
+    }
+    let opened=if cfg!(target_os="macos"){
+        let bundle=exe.ancestors().find(|p|p.extension().is_some_and(|e|e=="app"))
+            .ok_or_else(||err("Firefox signed route requires a verified application bundle"))?;
+        Command::new("/usr/bin/open").args(["-g","-a"]).arg(bundle).arg(AMO).status()?.success()
+    }else{
+        Command::new(exe).args(["-new-tab",AMO]).spawn().is_ok()
+    };
+    if opened{report(log,"Firefox signed deployment: official AMO listing requested; browser approval and installed version are not yet verified.")}
+    else{Err(err("Could not open the signed AMO listing"))}
+}
 #[cfg(target_os="macos")]
 fn dialog(message:&str){
     if env::var("CHATGPT_QUEUE_OPTIMIZER_INSTALLER_NO_DIALOG").ok().as_deref()==Some("true"){return;}
@@ -160,7 +180,7 @@ fn manual(repo:&Path,target:&str,exe:&Path,log:&mut fs::File)->Result<()>{
                 report(log,"Firefox UI reports the expected add-on and fingerprinted filename; independent live RDP verification remains unavailable.")?;
                 return Err(err("Firefox UI installation reported; live source/version verification pending"));
             },
-            Some("background")=>{
+            Some("background") if env::var("CPO_FIREFOX_OPEN_DEBUG_TAB").as_deref()==Ok("1")=>{
                 // LaunchServices -g does not activate Firefox. Retry the
                 // guarded loader briefly if the user selects the opened tab;
                 // never steal focus or send input to another application.
@@ -229,6 +249,13 @@ pub(super) fn run(repo:&Path,selection:&str,paths:&[Option<String>;3],opts:&Opti
     }
     if opts.no_temporary_loader{
         report(&mut log,"Legacy --no-temporary-loader accepted; normal-profile Firefox debugging is now the default on macOS and Linux.")?;
+    }
+    if !opts.no_restart{
+        if let Some((_,_,exe))=available.iter().find(|(target,_,_)|*target=="Firefox"){
+            if let Err(error)=signed_firefox_route(exe,&mut log){
+                report(&mut log,&format!("Firefox signed deployment deferred: {error}; unsigned workflow continues."))?;
+            }
+        }
     }
     let code=logged_child(Command::new(env::current_exe()?).arg("package").arg("--repo-dir").arg(repo),&mut log)?;
     if code!=0{return Err(err("Packaging failed; no browser modified"));}
