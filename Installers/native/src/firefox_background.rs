@@ -21,7 +21,7 @@ fn failure(kind:&'static str,detail:impl Into<String>)->Box<dyn std::error::Erro
     Box::new(DebuggerFailure{kind,detail:detail.into()})
 }
 #[cfg(target_os="macos")]
-pub(super) fn authorization_uncertain(error:&dyn std::error::Error)->bool{
+pub(super) fn authorization_uncertain(error:&(dyn std::error::Error + 'static))->bool{
     error.downcast_ref::<DebuggerFailure>().is_some_and(|e|matches!(e.kind,"authorization-pending"|"authorization-or-disconnect"|"authorization-denied"))
 }
 fn timed_out(e:&io::Error)->bool{matches!(e.kind(),io::ErrorKind::WouldBlock|io::ErrorKind::TimedOut)}
