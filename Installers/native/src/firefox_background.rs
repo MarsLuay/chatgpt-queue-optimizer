@@ -42,15 +42,22 @@ pub(super) fn install(socket:&Path,xpi:&Path,id:&str)->Result<()>{
     if !m.file_type().is_socket()||m.uid()!=uid||!parent.is_dir()||parent.uid()!=uid||parent.mode()&0o077!=0{
         return Err(err("Debugger socket must be owned by the current user in a private directory"));
     }
-    let mut stream=UnixStream::connect(socket)?;
-    stream.set_read_timeout(Some(Duration::from_secs(12)))?;stream.set_write_timeout(Some(Duration::from_secs(4)))?;
+    let mut stream=UnixStream::connect(socket).map_err(|e|err(format!("Firefox debugger socket connection failed: {e}")))?;
+    // Firefox may wait for the user to approve its connection dialog before
+    // issuing the root greeting. Give that one connection time to settle;
+    // never reconnect to bypass a denied or unanswered authorization.
+    stream.set_read_timeout(Some(Duration::from_secs(60)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(4)))?;
     let mut reader=BufReader::new(stream.try_clone()?);
-    let greeting=receive(&mut reader)?;
+    let greeting=receive(&mut reader).map_err(|e|err(format!("Firefox debugger root greeting unavailable: {e}; approve the browser connection prompt if shown")))?;
     if greeting["from"]!="root"{return Err(err("Not a Firefox RDP root greeting"));}
-    let root=request(&mut stream,&mut reader,json!({"to":"root","type":"getRoot"}),"root")?;
+    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+    let root=request(&mut stream,&mut reader,json!({"to":"root","type":"getRoot"}),"root")
+        .map_err(|e|err(format!("Firefox debugger getRoot failed: {e}")))?;
     let actor=root["addonsActor"].as_str().filter(|s|!s.is_empty()).ok_or_else(||err("Firefox debugger has no add-ons actor"))?;
     let path=xpi.to_str().ok_or_else(||err("Firefox XPI path is not UTF-8"))?;
-    let reply=request(&mut stream,&mut reader,json!({"to":actor,"type":"installTemporaryAddon","addonPath":path,"openDevTools":false}),actor)?;
+    let reply=request(&mut stream,&mut reader,json!({"to":actor,"type":"installTemporaryAddon","addonPath":path,"openDevTools":false}),actor)
+        .map_err(|e|err(format!("Firefox debugger temporary add-on request failed: {e}")))?;
     if reply["addon"]["id"].as_str()!=Some(id){return Err(err("Firefox temporary add-on identity not verified"));}
     Ok(())
 }
