@@ -1,6 +1,7 @@
 //! Install a validated XPI through a private Firefox RDP Unix socket.
 //! macOS can start an ephemeral listener in the existing profile and request
-//! a graceful restart once if needed. Never change security preferences,
+//! a graceful restart once if needed and enable the two developer preferences
+//! in the verified offline profile. Never disable connection authorization,
 //! expose TCP, force quit the browser, or create a browsing profile.
 use super::{err,Result};
 use serde_json::{json,Value};
@@ -182,19 +183,86 @@ function run(argv) {
             "Cannot select Firefox profile safely: {} unique browser PIDs, {} verified profile owners, {} configured defaults; no restart attempted",
             pids.len(),owners.len(),defaults.len())))
     }
-    // Firefox gates --start-debugger-server on both developer preferences.
-    // Inspect only the two exact pref declarations; absence is not proof of
-    // the effective value (policy/defaults can override it). Do not modify
-    // prefs or disable the connection authorization prompt.
-    fn explicitly_disabled_debugger(profile:&Path)->bool{
+    // Only these two Firefox developer-tool preferences are managed.
+    // Never change connection authorization, signature verification, enterprise
+    // policy, TCP settings, user.js, or preferences belonging to another profile.
+    const DEBUGGER_PREFS:[&str;2]=["devtools.chrome.enabled","devtools.debugger.remote-enabled"];
+
+    fn enabled_debugger_preferences(text:&str)->Result<String>{
+        let mut output=String::with_capacity(text.len()+160);
+        let mut seen=[false;2];
+        for line in text.split_inclusive('\n'){
+            let mut matched=false;
+            for (index,key) in DEBUGGER_PREFS.iter().enumerate(){
+                let prefix=format!("user_pref(\"{key}\",");
+                if let Some(value)=line.trim().strip_prefix(&prefix){
+                    if !matches!(value.trim(),"true);"|"false);"){
+                        return Err(err("Unexpected Firefox debugger preference syntax; leaving preferences unchanged"));
+                    }
+                    if !seen[index]{
+                        output.push_str(&format!("user_pref(\"{key}\", true);\n"));
+                        seen[index]=true;
+                    }
+                    matched=true;
+                    break;
+                }
+            }
+            if !matched{output.push_str(line);}
+        }
+        for (index,key) in DEBUGGER_PREFS.iter().enumerate(){
+            if !seen[index]{
+                if !output.is_empty()&&!output.ends_with('\n'){output.push('\n');}
+                output.push_str(&format!("user_pref(\"{key}\", true);\n"));
+            }
+        }
+        Ok(output)
+    }
+
+    // Firefox owns prefs.js while running. Only write after the verified
+    // profile owner has quit; recheck process identity and original bytes
+    // before atomically publishing. Never create a new profile.
+    fn enable_debugger_offline(profile:&Path,still_idle:impl Fn()->Result<bool>)->Result<bool>{
+        use std::os::unix::fs::OpenOptionsExt;
+        let uid=Command::new("/usr/bin/id").arg("-u").output()?;
+        if !uid.status.success(){return Err(err("Cannot identify Firefox profile owner"));}
+        let uid=std::str::from_utf8(&uid.stdout)?.trim().parse::<u32>()?;
+        let directory=fs::symlink_metadata(profile)?;
+        if profile.canonicalize()?!=profile||!directory.is_dir()||directory.uid()!=uid||directory.mode()&0o022!=0{
+            return Err(err("Unsafe Firefox profile directory"));
+        }
         let path=profile.join("prefs.js");
-        if !fs::symlink_metadata(&path).is_ok_and(|m|m.is_file()&&m.len()<=16*1024*1024){return false;}
-        let Ok(text)=fs::read_to_string(path) else{return false;};
-        ["devtools.chrome.enabled","devtools.debugger.remote-enabled"].iter().any(|key|{
-            let prefix=format!("user_pref(\"{key}\",");
-            text.lines().filter_map(|line|line.trim().strip_prefix(&prefix))
-                .last().is_some_and(|value|value.trim()=="false);")
-        })
+        let meta=fs::symlink_metadata(&path)?;
+        if !meta.is_file()||meta.uid()!=uid||meta.nlink()!=1||meta.mode()&0o022!=0||meta.len()>16*1024*1024{
+            return Err(err("Unsafe Firefox prefs.js; refusing to edit"));
+        }
+        if !still_idle()?{return Err(err("Firefox profile is active; preference update deferred"));}
+        let original=fs::read_to_string(&path)?;
+        let updated=enabled_debugger_preferences(&original)?;
+        if updated==original{return Ok(false);}
+        let stage_dir=Command::new("/usr/bin/mktemp").arg("-d").arg(profile.join(".cpo-prefs.XXXXXXXX")).output()?;
+        if !stage_dir.status.success(){return Err(err("Could not stage Firefox preferences"));}
+        let stage_dir=PathBuf::from(std::str::from_utf8(&stage_dir.stdout)?.trim());
+        let staged=stage_dir.join("prefs.js");
+        let result=(||->Result<()>{
+            let dir=fs::symlink_metadata(&stage_dir)?;
+            if stage_dir.parent()!=Some(profile)||!dir.is_dir()||dir.uid()!=uid||dir.mode()&0o077!=0{
+                return Err(err("Unsafe Firefox preference staging directory"));
+            }
+            let mut file=fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&staged)?;
+            file.write_all(updated.as_bytes())?;
+            file.sync_all()?;
+            let current=fs::symlink_metadata(&path)?;
+            if !still_idle()?||!current.is_file()||current.uid()!=uid||current.nlink()!=1||
+                current.dev()!=meta.dev()||current.ino()!=meta.ino()||fs::read_to_string(&path)?!=original{
+                return Err(err("Firefox preferences or profile owner changed; update deferred"));
+            }
+            fs::rename(&staged,&path)?;
+            Ok(())
+        })();
+        let _=fs::remove_file(&staged);
+        let _=fs::remove_dir(&stage_dir);
+        result?;
+        Ok(true)
     }
     struct PrivateSocket{dir:PathBuf}
     impl PrivateSocket{
@@ -252,9 +320,6 @@ function run(argv) {
             // restart to bypass a rejected or unanswered connection prompt.
             return install(&socket,xpi,id);
         }
-        if explicitly_disabled_debugger(&profile){
-            return Err(err("Firefox profile records remote debugging as disabled; skipping futile restart. Use the guarded add-on UI or enable browser/add-on and remote debugging explicitly."));
-        }
         if std::env::var_os("CPO_FIREFOX_NO_RESTART").is_some(){
             return Err(err("Debugger not started; restart fallback disabled"));
         }
@@ -268,7 +333,7 @@ function run(argv) {
         if !current.contains(&pid)||select_owner(&current)?!=(pid,profile.clone())||active_profile(pid)?!=profile{
             return Err(err("Firefox session changed; refusing to restart"));
         }
-        report("Firefox: debugger did not start in the running session. Requesting one graceful restart of the same profile; open tabs may require session restoration.")?;
+        report("Firefox: debugger unavailable. Requesting one graceful restart of the same profile to enable browser/add-on and remote debugging; open tabs may require session restoration.")?;
         if app_control(&bundle,&exe,"quit",Some(pid))?!="requested"{
             return Err(err("Firefox declined graceful quit; no force quit attempted"));
         }
@@ -299,6 +364,28 @@ function run(argv) {
         // the selected existing profile rather than forward to their windows.
         // Firefox's own profile locking remains authoritative.
         let launch_flag=if remaining.is_empty(){"-g"}else{"-gn"};
+        let idle=||->Result<bool>{
+            let live=running(&bundle,&exe)?;
+            if !live.is_subset(&remaining){return Ok(false);}
+            // Any surviving browser whose profile cannot be established is
+            // treated as ambiguous instead of assuming it is unrelated.
+            for candidate in live{
+                if active_profile(candidate)?==profile{return Ok(false);}
+            }
+            Ok(true)
+        };
+        match enable_debugger_offline(&profile,idle){
+            Ok(true)=>report("Firefox: enabled browser/add-on and remote debugging in the verified profile; connection authorization unchanged.")?,
+            Ok(false)=>report("Firefox: debugger preferences already enabled; retrying startup.")?,
+            Err(error)=>{
+                // Do not strand the browser on a failed configuration write.
+                if idle().unwrap_or(false){
+                    let _=Command::new("/usr/bin/open").args([launch_flag,"-a"]).arg(&bundle)
+                        .args(["--args","--profile"]).arg(&profile).status();
+                }
+                return Err(error);
+            }
+        }
         let status=Command::new("/usr/bin/open").args([launch_flag,"-a"]).arg(&bundle)
             .arg("--args").args(debugger_args(&profile,&socket)).status()?;
         if !status.success(){
@@ -311,7 +398,7 @@ function run(argv) {
             return Err(err("Could not reopen Firefox with the debugger; normal reopening attempted"));
         }
         if !wait_socket(&socket,45){
-            return Err(err("Firefox reopened but did not start its debugger; enable browser/add-on and remote debugging in Firefox if desired"));
+            return Err(err("Firefox reopened with debugger preferences enabled but no private listener appeared; check Firefox policy or user.js overrides"));
         }
         install(&socket,xpi,id)
     }
@@ -332,6 +419,16 @@ function run(argv) {
             assert!(choose_owner(&owners,&BTreeSet::new()).is_none());
             assert!(choose_owner(&owners,&BTreeSet::from([a.clone(),b])).is_none());
             assert!(choose_owner(&[(42,a.clone()),(43,a.clone())],&BTreeSet::from([a])).is_none());
+        }
+        #[test]fn debugger_preferences_are_idempotent_and_preserve_other_settings(){
+            let original="user_pref(\"devtools.chrome.enabled\", false);\nuser_pref(\"devtools.debugger.prompt-connection\", true);\nuser_pref(\"browser.startup.page\", 3);\n";
+            let updated=enabled_debugger_preferences(original).unwrap();
+            assert!(updated.contains("user_pref(\"devtools.chrome.enabled\", true);"));
+            assert!(updated.contains("user_pref(\"devtools.debugger.remote-enabled\", true);"));
+            assert!(updated.contains("user_pref(\"devtools.debugger.prompt-connection\", true);"));
+            assert!(updated.contains("user_pref(\"browser.startup.page\", 3);"));
+            assert_eq!(enabled_debugger_preferences(&updated).unwrap(),updated);
+            assert!(enabled_debugger_preferences("user_pref(\"devtools.chrome.enabled\", 7);\n").is_err());
         }
         #[test]fn launch_keeps_exact_profile_and_private_socket(){
             let args=debugger_args(Path::new("/existing profile"),Path::new("/private/tmp/cpo-rdp.test/debug.sock"));
