@@ -77,7 +77,7 @@ fn dependency(package:&str,cask:bool,log:&mut fs::File)->Result<bool>{
     let result=logged_child(&mut command,log)?==0;path_refresh()?;Ok(result)
 }
 fn help(repo:&Path,lines:&[String])->Result<()>{
-    fs::write(repo.join("build/installer-help-links.txt"),lines.join("\n")+"\n")?;
+    fs::write(super::build_root(repo).join("installer-help-links.txt"),lines.join("\n")+"\n")?;
     for line in lines{println!("{line}");}Ok(())
 }
 fn targets(browser:&str,options:&Options)->Result<Vec<&'static str>>{
@@ -175,7 +175,7 @@ fn manual(repo:&Path,target:&str,exe:&Path,log:&mut fs::File)->Result<()>{
 }
 pub(super) fn run(repo:&Path,selection:&str,paths:&[Option<String>;3],opts:&Options)->Result<()>{
     path_refresh()?;
-    let build=repo.join("build");fs::create_dir_all(&build)?;
+    let build=super::build_root(repo);fs::create_dir_all(&build)?;
     let mut log=fs::OpenOptions::new().create(true).append(true).open(build.join("installer.log"))?;
     let mut links=Vec::new();
     report(&mut log,&format!("Native installer: {}",repo.display()))?;
