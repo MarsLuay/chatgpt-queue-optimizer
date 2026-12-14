@@ -28,6 +28,58 @@ const HOST: &str = r####"(() => {
     let enabled = false;
     let busy = false;
     let usageTimer = null;
+    let visibleRows = [];
+    let pinnedIds = new Set();
+    const pinKey = store => 'litePinned:' + store;
+
+    function renderSidebar() {
+        const query = el('chat-search').value.trim().toLowerCase();
+        const current = visibleRows.find(row => row.url === conversation.value);
+        const selected = current ? conversationUrl(current.url) : null;
+        const pinned = [];
+        const recent = [];
+        for (const row of visibleRows) {
+            if (query && !row.title.toLowerCase().includes(query)) continue;
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = 'chat-row';
+            button.textContent = row.title;
+            button.title = row.title;
+            button.setAttribute('aria-current', String(row.url === conversation.value));
+            button.onclick = () => {
+                if (!enabled || busy) return;
+                conversation.value = row.url;
+                renderSidebar();
+                const next = [...el('pinned-chats').children, ...el('recent-chats').children]
+                    .find(node => node.getAttribute('aria-current') === 'true');
+                next?.focus?.();
+            };
+            (pinnedIds.has(conversationUrl(row.url)?.id) ? pinned : recent).push(button);
+        }
+        el('pinned-chats').replaceChildren(...pinned);
+        el('recent-chats').replaceChildren(...recent);
+        el('pinned-section').hidden = !pinned.length;
+        el('chat-empty').hidden = !!(pinned.length || recent.length);
+        el('chat-empty').textContent = query ? 'No matching chats.' : 'No saved conversations. Open ChatGPT and refresh chats to import visible history.';
+        el('chat-heading').textContent = current?.title || 'Where should we begin?';
+        el('chat-hint').textContent = selected ? 'Open the full conversation or queue prompts without keeping its tab active.' : 'Select a chat to queue prompts or open it in ChatGPT.';
+        el('open').disabled = !selected;
+        el('pin').disabled = !selected;
+        el('queue-submit').disabled = !selected;
+        el('pin').textContent = selected && pinnedIds.has(selected.id) ? 'Unpin chat' : 'Pin chat';
+    }
+
+    async function togglePin() {
+        const store = account.value;
+        const chat = selectedChat();
+        const next = new Set(pinnedIds);
+        if (next.has(chat.id)) next.delete(chat.id);
+        else next.add(chat.id);
+        await invoke('localSet', {[pinKey(store)]:Array.from(next)});
+        if (account.value !== store) return;
+        pinnedIds = next;
+        renderSidebar();
+    }
 
     function status(message) {
         el('status').textContent = message;
@@ -103,15 +155,19 @@ const HOST: &str = r####"(() => {
     async function render() {
         const store = account.value;
         const previous = conversation.value;
-        const saved = await rowsFor(store);
+        const [saved, pins] = await Promise.all([rowsFor(store), invoke('localGet',[pinKey(store)])]);
         const routed = requestedChat && store === (navigation.get('account') || defaultStore)
             ? conversationUrl(requestedChat) : null;
         if(routed && !saved.some(row=>row.url===routed.url))saved.unshift({url:routed.url,title:'Conversation from this link'});
 
         if (account.value !== store) return;
-        conversation.replaceChildren(...saved.map(row => new Option(row.title, row.url)));
-        if (saved.some(row => row.url === previous)) conversation.value = previous;
-        else if(routed)conversation.value=routed.url;
+        visibleRows = saved.filter(row => conversationUrl(row?.url)).map(row => ({url:row.url,title:String(row.title || 'Untitled chat')}));
+        pinnedIds = new Set(Array.isArray(pins?.[pinKey(store)]) ? pins[pinKey(store)] : []);
+        conversation.replaceChildren(...visibleRows.map(row => new Option(row.title, row.url)));
+        if (visibleRows.some(row => row.url === previous)) conversation.value = previous;
+        else if(routed) conversation.value = routed.url;
+        else conversation.value = '';
+        renderSidebar();
         await renderJobs();
         await renderUsage();
     }
@@ -399,7 +455,7 @@ const HOST: &str = r####"(() => {
         return rows;
     }
 
-    async function importHistory() {
+    async function importHistory(silent = false) {
         await refreshAccounts();
         const store = account.value;
         const max = engine.call('cpo_lite_limit',[0]);
@@ -435,7 +491,7 @@ const HOST: &str = r####"(() => {
             [namespace + store]:Array.from(found.values())
         });
         await render();
-        status(imported ? 'Saved ' + found.size + ' conversation links.' : 'Open ChatGPT in this account, then refresh to import its visible history.');
+        if (!silent) status(imported ? 'Saved ' + found.size + ' conversation links.' : 'Open ChatGPT in this account, then refresh to import its visible history.');
     }
 
     async function openConversation(active) {
@@ -542,14 +598,25 @@ const HOST: &str = r####"(() => {
         const preference = await engine.readExtensionPreference();
         await refreshAccounts();
         applyPreference(preference);
-        await render();
+        workspace.disabled = true;
+        if (enabled) await importHistory(true);
+        else await render();
+        workspace.disabled = !enabled;
         if (enabled) status('');
         el('home').onclick = () => run(async () => { await createTab('https://chatgpt.com/',true,account.value); status('Opened ChatGPT. Refresh usage after the page loads.'); });
         el('refresh').onclick = () => run(importHistory);
+        el('chat-search').oninput = renderSidebar;
+        el('pin').onclick = () => run(togglePin);
         el('open').onclick = () => run(async () => { await openConversation(true); await renderUsage(); });
         el('unload').onclick = () => run(unload);
         el('usage-refresh').onclick = () => run(renderUsage);
-        account.onchange = () => run(render);
+        account.onchange = () => run(async () => {
+            conversation.value = '';
+            el('chat-search').value = '';
+            visibleRows = [];
+            pinnedIds = new Set();
+            await importHistory(true);
+        });
         el('queue').onsubmit = event => { event.preventDefault(); run(enqueue); };
         chrome.storage.onChanged.addListener((changes, area) => {
             if (area === 'sync' && changes[engine.extensionKey]) {
