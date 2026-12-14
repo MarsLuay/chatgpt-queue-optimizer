@@ -40,6 +40,10 @@ Diagnostics: `build/installer.log`, `build/installer-help-links.txt`, and per-se
 
 Use explicit browser paths with `-FirefoxPath`, `-ChromiumPath`, or `-ChromePath` if multiple installations exist. Chromium uses a stable development key and local extension directory. Firefox uses content-hashed temporary XPIs. The native UI backend requires a visible Windows desktop and English accessible controls. Logs are written under `build/logs/install-local-*.log`. There is no legacy PowerShell fallback.
 
+## External installer artifacts (macOS)
+
+The ObsidianNotes strict external-storage launcher supplies `CPO_ARTIFACT_ROOT` in its verified private external volume. The native helper validates the checkout-specific directory, generates WASM and JS there, and stores packaged extension trees, ZIP/XPI files, build-profile snapshots and logs in its `build/` child. Browser deployment uses those paths directly. Existing source-local artifacts are not deleted. Keep the volume mounted while using an unpacked extension. Standalone builds retain the repository-local layout. Managed AMO publishing is deferred with external output selected because its release checks require source-local generated files; unsigned local installation continues and signed installation remains independent.
+
 ## Build and publish
 
 ```bash
