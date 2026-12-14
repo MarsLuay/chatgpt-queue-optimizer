@@ -511,7 +511,16 @@ fn finish_upload(local_only:bool,managed:bool,local_failed:bool,credentials:impl
     Ok(())
 }
 fn publish(repo:&Path,local_only:bool,configured:Option<(String,String)>)->Result<()>{
+    publish_verified(repo,local_only,configured,None)
+}
+fn publish_verified(repo:&Path,local_only:bool,configured:Option<(String,String)>,verified_hash:Option<&str>)->Result<()>{
+    validate_artifact_root(repo)?;
     let version=package(repo)?;
+    if let Some(expected)=verified_hash{
+        if firefox_source_hash(&build_root(repo).join("firefox-src"))?!=expected{
+            return Err(err("Packaged Firefox payload changed after release validation; submission blocked"));
+        }
+    }
     let source=build_root(repo).join("firefox-src");let artifacts=build_root(repo).join("amo-artifacts");
     fs::create_dir_all(&artifacts)?;
     let logs=build_root(repo).join("logs");fs::create_dir_all(&logs)?;
@@ -567,12 +576,6 @@ fn credentials()->Result<(String,String)>{
     read_credentials_with(key,secret,io::stdin().is_terminal(),|prompt|Ok(rpassword::prompt_password(prompt)?))
 }
 pub(crate) fn auto_publish_if_different(repo:&Path)->Result<String>{
-    if env::var_os("CPO_ARTIFACT_ROOT").is_some(){
-        // Managed publishing runs repository-local npm checks against generated
-        // files. Do not silently test stale internal artifacts or repopulate
-        // internal storage. Signed AMO installation remains independent.
-        return Ok("AMO auto-publish deferred in external artifact mode; unsigned local installation continues. Run the standalone managed publisher for release validation.".into());
-    }
     let profile=env::var("CPO_WASM_PROFILE").unwrap_or_else(|_|"standard".into());
     if profile!="standard"{
         return Ok(format!("AMO auto-publish skipped for the {profile} build profile; only canonical standard artifacts are submitted. The unsigned Firefox installation will still be attempted."));
@@ -610,21 +613,134 @@ pub(crate) fn auto_publish_if_different(repo:&Path)->Result<String>{
 fn managed_publish(repo:&Path)->Result<()>{
     managed_publish_versioned(repo,None)
 }
+// Stage only tracked source into a private external scratch tree. Relative
+// imports, WASM fixtures, lint and typecheck continue to see the normal
+// project layout without copying ignored local files or credentials.
+fn copy_release_sources(repo:&Path,dest:&Path)->Result<()>{
+    let output=Command::new("git").current_dir(repo).args(["ls-files","--stage","-z"]).output()?;
+    if !output.status.success(){return Err(err("Cannot enumerate release sources"));}
+    let mut count=0usize;
+    for record in output.stdout.split(|b|*b==0).filter(|r|!r.is_empty()){
+        let record=std::str::from_utf8(record)?;
+        let (meta,name)=record.split_once('\t').ok_or_else(||err("Invalid Git index record"))?;
+        let mut fields=meta.split_whitespace();
+        let mode=fields.next().unwrap_or("");
+        let _oid=fields.next();
+        if !matches!(mode,"100644"|"100755")||fields.next()!=Some("0")||fields.next().is_some(){
+            return Err(err("Release staging requires regular, conflict-free tracked files"));
+        }
+        let relative=Path::new(name);
+        if !relative.components().all(|p|matches!(p,std::path::Component::Normal(_)))||
+            relative.components().any(|p|p.as_os_str()==".git"){
+            return Err(err("Invalid tracked release path"));
+        }
+        let source=repo.join(relative);
+        if source.canonicalize()?!=source||!fs::symlink_metadata(&source)?.is_file(){
+            return Err(err("Refusing redirected tracked release source"));
+        }
+        let target=dest.join(relative);
+        fs::create_dir_all(target.parent().ok_or_else(||err("Missing release source parent"))?)?;
+        fs::copy(source,target)?;
+        count+=1;
+    }
+    if count==0||!dest.join("package-lock.json").is_file()||!dest.join("manifest.json").is_file(){
+        return Err(err("Incomplete tracked release source snapshot"));
+    }
+    Ok(())
+}
+fn release_validation_commands(repo:&Path,scratch:Option<&Path>)->Result<()>{
+    let configure=|command:&mut Command|{
+        command.current_dir(repo).env_remove("WEB_EXT_API_KEY").env_remove("WEB_EXT_API_SECRET");
+        if let Some(scratch)=scratch{
+            command.env_remove("CPO_ARTIFACT_ROOT")
+                .env("CARGO_TARGET_DIR",scratch.join("cargo-target"))
+                .env("CARGO_BUILD_BUILD_DIR",scratch.join("cargo-target"))
+                .env("TMPDIR",scratch.join("tmp")).env("TMP",scratch.join("tmp")).env("TEMP",scratch.join("tmp"))
+                .env("NPM_CONFIG_CACHE",scratch.join("npm-cache"));
+            // Do not let inherited repository selectors redirect the temporary
+            // Git index used by the existing tracked-file secret scanner.
+            for key in ["GIT_DIR","GIT_WORK_TREE","GIT_INDEX_FILE","GIT_COMMON_DIR","GIT_OBJECT_DIRECTORY","GIT_ALTERNATE_OBJECT_DIRECTORIES"]{command.env_remove(key);}
+        }
+    };
+    let mut install=npm();configure(&mut install);
+    checked(install.args(["ci","--ignore-scripts","--no-audit","--no-fund"]))?;
+    let mut check=npm();configure(&mut check);
+    checked(check.args(["run","check"]))?;
+    let mut cargo=Command::new("cargo");configure(&mut cargo);
+    checked(cargo.args(["test","--manifest-path","Installers/native/Cargo.toml"]))?;
+    for (_,source) in MODULES{
+        let output=match scratch{Some(dir)=>dir.join("native-tests"),None=>build_root(repo)};
+        fs::create_dir_all(&output)?;
+        let executable=output.join(format!("release-test-{}{}",source.trim_end_matches(".rs"),env::consts::EXE_SUFFIX));
+        let mut compiler=Command::new("rustc");configure(&mut compiler);
+        checked(compiler.args(["--edition=2021","--test"]).arg(repo.join("rust").join(source)).arg("-o").arg(&executable))?;
+        let mut test=Command::new(&executable);configure(&mut test);checked(&mut test)?;
+    }
+    Ok(())
+}
+fn validate_external_release(repo:&Path)->Result<()>{
+    validate_artifact_root(repo)?;
+    let artifacts=artifact_root(repo);
+    // Separate scratch from the persistent artifact tree: npm creates links
+    // inside node_modules and those are not valid persistent cache entries.
+    let base=artifacts.parent().ok_or_else(||err("External cache parent missing"))?;
+    let scratch=base.join(format!(".queue-optimizer-release-validation-{}-{}",std::process::id(),stamp()));
+    let mut builder=fs::DirBuilder::new();
+    #[cfg(unix)]{use std::os::unix::fs::DirBuilderExt;builder.mode(0o700);}
+    builder.create(&scratch)?;
+    let _cleanup=Cleanup(scratch.clone());
+    let stage=scratch.join("source");fs::create_dir(&stage)?;
+    fs::create_dir(scratch.join("tmp"))?;
+    let head=git_output(repo,&["rev-parse","HEAD"])?;
+    let input=package_input_hash(repo)?;
+    let output=package_output_hash(&artifacts)?;
+    copy_release_sources(repo,&stage)?;
+    // Provide a private index for the unchanged npm check:secrets script and
+    // Rust secret-scanner tests. No original Git metadata, remote or history
+    // is copied. Only tracked source is staged, before generated files exist.
+    let git=|args:&[&str]|->Result<()>{
+        let mut cmd=Command::new("git");
+        cmd.current_dir(&stage).args(args).env_remove("WEB_EXT_API_KEY").env_remove("WEB_EXT_API_SECRET");
+        for key in ["GIT_DIR","GIT_WORK_TREE","GIT_INDEX_FILE","GIT_COMMON_DIR","GIT_OBJECT_DIRECTORY","GIT_ALTERNATE_OBJECT_DIRECTORIES"]{cmd.env_remove(key);}
+        checked(&mut cmd)
+    };
+    git(&["init","--quiet","--template="])?;
+    git(&["add","--force","--","."])?;
+    // Reuse the actual resolved native lockfile if present, without making
+    // the original ignored lockfile a tracked release source.
+    let lock=repo.join("Installers/native/Cargo.lock");
+    if lock.exists(){
+        if lock.canonicalize()?!=lock||!fs::symlink_metadata(&lock)?.is_file(){return Err(err("Unsafe native release lockfile"));}
+        fs::copy(lock,stage.join("Installers/native/Cargo.lock"))?;
+    }
+    copy_package_outputs(&artifacts,&stage)?;
+    let staged_output=package_output_hash(&stage)?;
+    println!("Running complete release validation in external scratch: {}",scratch.display());
+    release_validation_commands(&stage,Some(&scratch))?;
+    if package_output_hash(&stage)?!=staged_output||package_output_hash(&artifacts)?!=output||
+        package_input_hash(repo)?!=input||git_output(repo,&["rev-parse","HEAD"])?!=head||
+        !git_output(repo,&["status","--porcelain","--untracked-files=normal"])?.is_empty(){
+        return Err(err("Release source or generated artifacts changed during validation; retry"));
+    }
+    println!("External release validation passed; source checkout left unchanged.");
+    Ok(())
+}
 fn managed_publish_versioned(repo:&Path,minimum_version:Option<&str>)->Result<()>{
-    if env::var_os("CPO_ARTIFACT_ROOT").is_some(){return Err(err("Managed release validation requires standalone source-local output"));}
+    let verified=std::cell::RefCell::new(None::<String>);
     managed_publish_with(repo,minimum_version,||{
         secrets::require_clean(repo)?;
         package(repo)?;
-        checked(npm().current_dir(repo).args(["ci","--ignore-scripts","--no-audit","--no-fund"]))?;
-        checked(npm().current_dir(repo).args(["run","check"]))?;
-        checked(Command::new("cargo").current_dir(repo).args(["test","--manifest-path","Installers/native/Cargo.toml"]))?;
-        for (_,source) in MODULES{
-            let executable=build_root(repo).join(format!("release-test-{}{}",source.trim_end_matches(".rs"),env::consts::EXE_SUFFIX));
-            checked(Command::new("rustc").current_dir(repo).args(["--edition=2021","--test"]).arg(repo.join("rust").join(source)).arg("-o").arg(&executable))?;
-            checked(&mut Command::new(&executable))?;
+        if env::var_os("CPO_ARTIFACT_ROOT").is_some(){
+            validate_external_release(repo)?;
+        }else{
+            release_validation_commands(repo,None)?;
         }
+        *verified.borrow_mut()=Some(firefox_source_hash(&build_root(repo).join("firefox-src"))?);
         Ok(())
-    },credentials,|values|publish(repo,false,Some(values)))
+    },credentials,|values|{
+        let hash=verified.borrow();
+        publish_verified(repo,false,Some(values),hash.as_deref())
+    })
 }
 fn managed_publish_with(repo:&Path,minimum_version:Option<&str>,preflight:impl FnOnce()->Result<()>,get_credentials:impl FnOnce()->Result<(String,String)>,submit:impl FnOnce((String,String))->Result<()>)->Result<()>{
     let top=PathBuf::from(git_output(repo,&["rev-parse","--show-toplevel"])?).canonicalize()?;
