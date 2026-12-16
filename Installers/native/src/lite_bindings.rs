@@ -24,6 +24,8 @@ const HOST: &str = r####"(() => {
     const accountKey = 'liteAccounts';
     const selectedAccountKey = 'liteSelectedAccount';
     const containerPrefix = 'ChatGPT Lite ';
+    const emailKey = store => 'liteAccountEmail:' + store;
+    const loginTabKey = id => 'liteLoginTab:' + id;
     const isContainerStore = store => /^firefox-container-\d+$/.test(store || '');
     const markerKey = tabId => 'liteManagedTab:' + tabId;
     const navigation = new URLSearchParams(window.location.search);
@@ -113,7 +115,7 @@ const HOST: &str = r####"(() => {
 
     function accountLabel(store) {
         if (store === defaultStore) return firefox ? 'Default account' : 'This browser profile';
-        return 'Firefox container ' + store.replace(/^firefox-container-/, '');
+        return 'Account ' + store.replace(/^firefox-container-/, '');
     }
 
     function createTab(url, active, store) {
@@ -134,6 +136,68 @@ const HOST: &str = r####"(() => {
         const chat = conversationUrl(conversation.value);
         if (!chat) throw new Error('Select a saved conversation first.');
         return chat;
+    }
+
+    // The injected function returns only the email, never the session object,
+    // access token, cookies, or password. The fetch runs in the tab's own store.
+    async function readChatGPTEmailInPage() {
+        if (location.origin !== 'https://chatgpt.com') return {known:false};
+        try {
+            const response = await fetch('https://chatgpt.com/api/auth/session', {
+                method:'GET', credentials:'include', cache:'no-store',
+                headers:{accept:'application/json'}
+            });
+            if (response.status === 401) return {known:true,email:null};
+            if (!response.ok) return {known:false};
+            const session = await response.json();
+            if (!session || typeof session !== 'object' || Array.isArray(session)) return {known:false};
+            const email = session.user?.email;
+            if (typeof email === 'string' && email.length <= 320 && /^[^\s@]+@[^\s@]+$/.test(email))
+                return {known:true,email};
+            if (Object.keys(session).length === 0 || session.user === null) return {known:true,email:null};
+            return {known:false};
+        } catch { return {known:false}; }
+    }
+
+    function validEmail(value) {
+        return typeof value === 'string' && value.length <= 320 && /^[^\s@]+@[^\s@]+$/.test(value);
+    }
+
+    async function refreshEmailLabels() {
+        if (!enabled) return;
+        const stores = Array.from(accountStores);
+        const all = await tabs();
+        // Query at most one eligible, currently loaded ChatGPT tab per store.
+        const byStore = new Map();
+        for (const tab of all) {
+            const store = storeOf(tab);
+            if (!accountStores.has(store) || !isChatGPTSiteTab(tab,store)) continue;
+            if (new URL(tab.url).origin !== 'https://chatgpt.com') continue;
+            if (!byStore.has(store) || tab.active) byStore.set(store,tab);
+        }
+        for (const store of stores) {
+            const tab = byStore.get(store);
+            if (!tab) continue;
+            try {
+                const injection = {target:{tabId:tab.id},func:readChatGPTEmailInPage};
+                if (!firefox) injection.world = 'MAIN';
+                const injected = await globalThis.CpoBrowserApi.inject(injection);
+                const first = Array.isArray(injected) ? injected[0] : injected;
+                const result = first && Object.prototype.hasOwnProperty.call(first,'result') ? first.result : first;
+                const current = await invoke('tabGet',tab.id);
+                if (!accountStores.has(store) || !isChatGPTSiteTab(current,store) || current.url !== tab.url) continue;
+                if (!result?.known || (result.email !== null && !validEmail(result.email))) continue;
+                // A confirmed sign-out clears the previous email. A network
+                // failure does not erase a previously verified local label.
+                const email = result.email;
+                await invoke('localSet',{[emailKey(store)]:email});
+                const option = Array.from(account.children).find(item=>item.value===store);
+                if (option) {
+                    option.text = email || option.getAttribute('data-fallback') || accountLabel(store);
+                    option.title = email ? 'Verified ChatGPT account email' : 'Signed out';
+                }
+            } catch {}
+        }
     }
 
     async function refreshAccounts() {
@@ -157,8 +221,18 @@ const HOST: &str = r####"(() => {
             if (containers === null && isContainerStore(previous) && accountStores.has(previous)) stores.add(previous);
         }
         accountStores = stores;
-        account.replaceChildren(...Array.from(stores, store => new Option(
-            store === defaultStore ? accountLabel(store) : names.get(store) || accountLabel(store), store)));
+        const emails = await invoke('localGet',Array.from(stores,emailKey));
+        const options = Array.from(stores, store => {
+            const name = names.get(store);
+            const number = typeof name === 'string' ? /^ChatGPT Lite ([1-9]\d*)$/.exec(name)?.[1] : null;
+            const fallback = number ? 'Account ' + number : accountLabel(store);
+            const email = emails?.[emailKey(store)];
+            const option = new Option(validEmail(email) ? email : fallback,store);
+            option.setAttribute('data-fallback',fallback);
+            option.title = validEmail(email) ? 'Last verified ChatGPT account email' : 'Log in to identify this account';
+            return option;
+        });
+        account.replaceChildren(...options);
         account.value = stores.has(previous) ? previous : defaultStore;
         el('add-account').hidden = !firefox;
         el('account-help').textContent = !firefox ? 'Use a separate browser profile for another account.'
@@ -169,8 +243,15 @@ const HOST: &str = r####"(() => {
     async function loginAccount() {
         const store = account.value;
         if (!accountStores.has(store)) throw new Error('Select an available account first.');
-        await createTab('https://chatgpt.com/auth/login',true,store);
-        status('Log in on the ChatGPT tab, then return here and refresh chats.');
+        // Establish the login-tab marker before navigating so an authentication
+        // redirect that drops cpo-full-site cannot replace the tab with Lite.
+        const tab = await invoke('tabCreate',firefox
+            ? {url:'about:blank',active:true,cookieStoreId:store} : {url:'about:blank',active:true});
+        if (!tab?.id || tab.incognito || storeOf(tab) !== store)
+            throw new Error('Could not open the selected login session safely.');
+        await invoke('localSet',{[loginTabKey(tab.id)]:{store,expires:Date.now()+30*60*1000}});
+        await invoke('tabUpdate',tab.id,{url:'https://chatgpt.com/auth/login?cpo-full-site=1'});
+        status('Log in on the ChatGPT tab, then return here. The account email updates automatically.');
     }
 
     async function switchAccount() {
@@ -506,6 +587,7 @@ const HOST: &str = r####"(() => {
 
     async function importHistory(silent = false) {
         await refreshAccounts();
+        await refreshEmailLabels();
         const store = account.value;
         const max = engine.call('cpo_lite_limit',[0]);
         const titleLimit = engine.call('cpo_lite_limit',[2]);
@@ -658,7 +740,8 @@ const HOST: &str = r####"(() => {
         el('pin').onclick = () => run(togglePin);
         el('open').onclick = () => run(async () => { await openConversation(true); await renderUsage(); });
         el('unload').onclick = () => run(unload);
-        el('usage-refresh').onclick = () => run(renderUsage);
+        el('usage-refresh').onclick = () => run(async () => { await refreshEmailLabels(); await renderUsage(); });
+        window.addEventListener?.('focus', () => run(refreshEmailLabels));
         el('add-account').onclick = () => run(addAccount);
         el('login-account').onclick = () => run(loginAccount);
         account.onchange = () => run(switchAccount);

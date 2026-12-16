@@ -90,7 +90,10 @@ async function openLiteForNavigation(sender) {
     const flags=Number(route?.type==='new'||route?.type==='existing')|2|
         (Number(url.searchParams.get('cpo-full-site')==='1')<<2);
     if(engine.call('cpo_lite_redirect',[flags])!==1||jobs.has(tabId))return {redirected:false};
-    const [stored,scheduled]=await Promise.all([readLocalStorage([QUEUE_DURABLE_STATE_KEY]),readScheduledMessages()]);
+    const loginKey='liteLoginTab:'+tabId;
+    const [stored,scheduled]=await Promise.all([readLocalStorage([QUEUE_DURABLE_STATE_KEY,loginKey]),readScheduledMessages()]);
+    const login=stored[loginKey];
+    if(login?.expires>Date.now() && login.store===(sender.tab.cookieStoreId || 'profile'))return {redirected:false};
     const hasWork=jobs.has(tabId)||!!stored[QUEUE_DURABLE_STATE_KEY]?.[tabId]||
         scheduled.some(item=>Number(item.tabId)===tabId&&(item.status==='pending'||item.status==='firing'));
     if(engine.call('cpo_lite_redirect',[flags|(Number(hasWork)<<3)])!==1)return {redirected:false};
@@ -864,6 +867,7 @@ chrome.runtime.onInstalled.addListener(() => {
 
 chrome.tabs.onRemoved.addListener((tabId) => {
     globalThis.CpoBrowserApi.invoke('localRemove','liteManagedTab:' + tabId).catch(()=>{});
+    globalThis.CpoBrowserApi.invoke('localRemove','liteLoginTab:' + tabId).catch(()=>{});
     revokeClickGrant(tabId);
     if(!jobs.canPersist()){
         if(jobs.has(tabId))emergencyStopQueues(tabId);

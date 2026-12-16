@@ -45,6 +45,8 @@ test('Lite imports and queues only within the selected Firefox container', async
     };
     const all = [{ ...tab, id: 1, cookieStoreId: accountA, title: 'First account' }, tab];
     const storage = {};
+    const emails = new Map([[1,'first@example.com'],[2,'second@example.com']]);
+    const events = new Map();
     const containers = [
         { cookieStoreId: accountA, name: 'ChatGPT Lite 1' },
         { cookieStoreId: accountB, name: 'ChatGPT Lite 2' },
@@ -59,7 +61,16 @@ test('Lite imports and queues only within the selected Firefox container', async
         case 'localGet': return Object.fromEntries(args[0].map(key => [key, storage[key]]));
         case 'localSet': Object.assign(storage, args[0]); return undefined;
         case 'tabQuery': return all;
-        case 'tabCreate': opened.push(args[0]); return { ...tab, cookieStoreId:args[0].cookieStoreId, url:args[0].url };
+        case 'tabCreate': {
+            const created = { ...tab, id:100+opened.length, cookieStoreId:args[0].cookieStoreId, url:args[0].url };
+            opened.push(created);
+            return created;
+        }
+        case 'tabUpdate': {
+            const created = opened.find(item=>item.id===args[0]);
+            if (created) Object.assign(created,args[1]);
+            return created;
+        }
         case 'tabGet': return all.find(candidate => candidate.id === args[0]);
         case 'containerQuery': return containers;
         case 'containerCreate': {
@@ -85,6 +96,12 @@ test('Lite imports and queues only within the selected Firefox container', async
     const browserApi = {
         invoke,
         inject: async ({target,func}) => {
+            if (func?.name === 'readChatGPTEmailInPage') {
+                const email = emails.get(target.tabId);
+                if (!email) return [{result:{known:true,email:null}}];
+                // Return only the projected email, never an account token.
+                return [{result:{known:true,email}}];
+            }
             assert.equal(target.tabId, tab.id);
             if (func?.name === 'readChatGPTUsageInPage') return [{ result: await func() }];
             return [{ result:[{url:'https://chatgpt.com/c/older-chat',title:'Older chat'}] }];
@@ -94,8 +111,8 @@ test('Lite imports and queues only within the selected Firefox container', async
     globalThis.CpoBrowserApi = browserApi;
     try {
         vm.runInNewContext(fs.readFileSync(path.join(root, 'lite.js'), 'utf8'), {
-            document, URL, URLSearchParams, window:{location:{search:'?account=firefox-container-2&conversation=%2Fc%2Fshared-id'}}, setTimeout, CpoQueueEngine:engine, CpoBrowserApi:browserApi,
-            Option: function Option(text, value) { this.text = text; this.value = value; },
+            document, URL, URLSearchParams, window:{location:{search:'?account=firefox-container-2&conversation=%2Fc%2Fshared-id'},addEventListener:(name,fn)=>events.set(name,fn)}, setTimeout, CpoQueueEngine:engine, CpoBrowserApi:browserApi,
+            Option: function Option(text, value) { this.text = text; this.value = value; this.attributes = new Map(); this.setAttribute=(name,value)=>this.attributes.set(name,value); this.getAttribute=name=>this.attributes.get(name); },
             location: { origin:'https://chatgpt.com' },
             fetch: async (url, options) => {
                 assert.equal(options.credentials, 'include');
@@ -114,8 +131,19 @@ test('Lite imports and queues only within the selected Firefox container', async
         await new Promise(setImmediate);
         const el = document.getElementById;
         const account = el('account');
-        assert.equal(account.children.find(option => option.value === accountB).text, 'ChatGPT Lite 2');
-        assert.deepEqual(Array.from(account.children, option => option.text), ['Default account','ChatGPT Lite 1','ChatGPT Lite 2']);
+        assert.equal(account.children.find(option => option.value === accountB).text, 'second@example.com');
+        assert.deepEqual(Array.from(account.children, option => option.text), ['Default account','first@example.com','second@example.com']);
+        assert.equal(storage['liteAccountEmail:' + accountA], 'first@example.com');
+        assert.equal(storage['liteAccountEmail:' + accountB], 'second@example.com');
+        emails.set(2,'updated@example.com');
+        await events.get('focus')();
+        assert.equal(account.children.find(option => option.value === accountB).text, 'updated@example.com');
+        emails.delete(2);
+        await events.get('focus')();
+        assert.equal(account.children.find(option => option.value === accountB).text, 'Account 2');
+        assert.equal(storage['liteAccountEmail:' + accountB], null);
+        emails.set(2,'second@example.com');
+        await events.get('focus')();
         assert.equal(account.value, accountB);
         assert.equal(el('conversation').value, url);
         assert.equal(el('chat-heading').textContent, 'Second account');
@@ -169,11 +197,12 @@ test('Lite imports and queues only within the selected Firefox container', async
         assert.equal(opened.at(-1).cookieStoreId, accountB);
         assert.equal(new URL(opened.at(-1).url).pathname, '/auth/login');
         assert.equal(new URL(opened.at(-1).url).searchParams.get('cpo-full-site'), '1');
+        assert.equal(storage['liteLoginTab:' + opened.at(-1).id].store,accountB);
         await el('add-account').onclick();
         const added = 'firefox-container-10';
         assert.equal(account.value, added);
         assert.equal(storage.liteSelectedAccount, added);
-        assert.equal(account.children.find(option => option.value === added).text, 'ChatGPT Lite 3');
+        assert.equal(account.children.find(option => option.value === added).text, 'Account 3');
         assert.equal(opened.at(-1).cookieStoreId, added);
         assert.equal(new URL(opened.at(-1).url).pathname, '/auth/login');
         assert.equal(el('conversation').value, '');
