@@ -213,6 +213,16 @@ test('Lite imports and queues only within the selected Firefox container', async
         await account.onchange();
         assert.equal(storage.liteSelectedAccount, accountB);
         assert.equal(el('recent-chats').children[0].textContent, 'Second account');
+        await el('scheduled-tasks').onclick();
+        assert.equal(opened.at(-1).cookieStoreId, accountB);
+        assert.equal(new URL(opened.at(-1).url).origin, 'https://chatgpt.com');
+        assert.equal(new URL(opened.at(-1).url).pathname, '/schedules');
+        assert.equal(new URL(opened.at(-1).url).searchParams.get('cpo-full-site'), '1');
+        account.value = added;
+        await account.onchange();
+        await el('scheduled-tasks').onclick();
+        assert.equal(opened.at(-1).cookieStoreId, added);
+        assert.equal(new URL(opened.at(-1).url).pathname, '/schedules');
     } finally {
         globalThis.CpoBrowserApi = oldApi;
     }
