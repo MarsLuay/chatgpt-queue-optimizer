@@ -32,6 +32,9 @@
         .account { border-top:1px solid var(--line); padding:10px 4px 0; display:grid; gap:6px; }
         .account label { color:var(--muted); font-size:.8rem; }
         .account select { width:100%; }
+        .account-actions { display:flex; gap:6px; }
+        .account-actions button { flex:1; }
+        .account-help { color:var(--muted); font-size:.76rem; margin:0; line-height:1.4; }
         .content { min-width:0; overflow:auto; display:flex; flex-direction:column; }
         .topbar { display:flex; gap:8px; align-items:center; padding:16px 24px; flex-wrap:wrap; }
         .topbar h1 { font-size:1.05rem; font-weight:600; margin:0 auto 0 0; }
@@ -95,6 +98,11 @@
             <div class="account">
                 <label for="account">Account</label>
                 <select id="account"></select>
+                <div class="account-actions">
+                    <button id="add-account" type="button" hidden>Add account</button>
+                    <button id="login-account" type="button">Log in</button>
+                </div>
+                <p id="account-help" class="account-help"></p>
             </div>
         </aside>
         <div class="content">

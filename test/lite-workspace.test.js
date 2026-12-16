@@ -45,6 +45,12 @@ test('Lite imports and queues only within the selected Firefox container', async
     };
     const all = [{ ...tab, id: 1, cookieStoreId: accountA, title: 'First account' }, tab];
     const storage = {};
+    const containers = [
+        { cookieStoreId: accountA, name: 'ChatGPT Lite 1' },
+        { cookieStoreId: accountB, name: 'ChatGPT Lite 2' },
+        { cookieStoreId: 'firefox-container-8', name: 'Banking' },
+        { cookieStoreId: 'firefox-container-9', name: 'Shopping' }
+    ];
     const requests = [];
     const opened = [];
     const invoke = async (method, ...args) => {
@@ -53,12 +59,14 @@ test('Lite imports and queues only within the selected Firefox container', async
         case 'localGet': return Object.fromEntries(args[0].map(key => [key, storage[key]]));
         case 'localSet': Object.assign(storage, args[0]); return undefined;
         case 'tabQuery': return all;
-        case 'tabCreate': opened.push(args[0]); return tab;
+        case 'tabCreate': opened.push(args[0]); return { ...tab, cookieStoreId:args[0].cookieStoreId, url:args[0].url };
         case 'tabGet': return all.find(candidate => candidate.id === args[0]);
-        case 'containerQuery': return [
-            { cookieStoreId: accountA, name: 'First' },
-            { cookieStoreId: accountB, name: 'Second' }
-        ];
+        case 'containerQuery': return containers;
+        case 'containerCreate': {
+            const created = { ...args[0], cookieStoreId:'firefox-container-10' };
+            containers.push(created);
+            return created;
+        }
         case 'tabSend': return { identity: { provider:'chatgpt', type:'existing', conversationId:'shared-id', key:'chatgpt:c:shared-id' } };
         case 'runtimeSend':
             requests.push(args[0]);
@@ -106,7 +114,8 @@ test('Lite imports and queues only within the selected Firefox container', async
         await new Promise(setImmediate);
         const el = document.getElementById;
         const account = el('account');
-        assert.equal(account.children.find(option => option.value === accountB).text, 'Second');
+        assert.equal(account.children.find(option => option.value === accountB).text, 'ChatGPT Lite 2');
+        assert.deepEqual(Array.from(account.children, option => option.text), ['Default account','ChatGPT Lite 1','ChatGPT Lite 2']);
         assert.equal(account.value, accountB);
         assert.equal(el('conversation').value, url);
         assert.equal(el('chat-heading').textContent, 'Second account');
@@ -156,6 +165,25 @@ test('Lite imports and queues only within the selected Firefox container', async
         assert.equal(queued.tabId, tab.id);
         assert.deepEqual(Array.from(queued.messages), ['First prompt','Second prompt']);
         assert.equal(storage['liteManagedTab:2'].store, accountB);
+        await el('login-account').onclick();
+        assert.equal(opened.at(-1).cookieStoreId, accountB);
+        assert.equal(new URL(opened.at(-1).url).pathname, '/auth/login');
+        assert.equal(new URL(opened.at(-1).url).searchParams.get('cpo-full-site'), '1');
+        await el('add-account').onclick();
+        const added = 'firefox-container-10';
+        assert.equal(account.value, added);
+        assert.equal(storage.liteSelectedAccount, added);
+        assert.equal(account.children.find(option => option.value === added).text, 'ChatGPT Lite 3');
+        assert.equal(opened.at(-1).cookieStoreId, added);
+        assert.equal(new URL(opened.at(-1).url).pathname, '/auth/login');
+        assert.equal(el('conversation').value, '');
+        assert.equal(el('recent-chats').children.length, 0);
+        assert.equal(storage['liteConversations:' + added].length, 0);
+        assert.deepEqual(Array.from(storage['litePinned:' + accountB]), ['older-chat']);
+        account.value = accountB;
+        await account.onchange();
+        assert.equal(storage.liteSelectedAccount, accountB);
+        assert.equal(el('recent-chats').children[0].textContent, 'Second account');
     } finally {
         globalThis.CpoBrowserApi = oldApi;
     }

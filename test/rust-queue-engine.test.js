@@ -351,6 +351,9 @@ test('native browser API routing and event classification reject unknown names a
     assert.equal(engine.call('cpo_content_event_kind',[5]),3);
     assert.equal(engine.call('cpo_content_event_kind',[13]),2);
     assert.equal(engine.call('cpo_api_mode',[9,2,3]),1);
+    assert.equal(engine.eventCode(2,'containerCreate'),19);
+    assert.equal(engine.call('cpo_api_mode',[19,1,3]),1);
+    assert.equal(engine.call('cpo_api_mode',[19,2,3]),0);
     assert.equal(engine.call('cpo_api_mode',[9,2,2]),2);
     assert.equal(engine.call('cpo_api_mode',[9,1,3]),0);
     assert.equal(engine.call('cpo_api_mode',[99,1,3]),0);

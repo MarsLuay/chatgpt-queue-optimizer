@@ -22,10 +22,14 @@ const HOST: &str = r####"(() => {
     const storeOf = tab => firefox ? tab?.cookieStoreId : defaultStore;
     const namespace = 'liteConversations:';
     const accountKey = 'liteAccounts';
+    const selectedAccountKey = 'liteSelectedAccount';
+    const containerPrefix = 'ChatGPT Lite ';
+    const isContainerStore = store => /^firefox-container-\d+$/.test(store || '');
     const markerKey = tabId => 'liteManagedTab:' + tabId;
     const navigation = new URLSearchParams(window.location.search);
     const requestedChat = navigation.get('conversation');
     let enabled = false;
+    let accountStores = new Set([defaultStore]);
     let busy = false;
     let usageTimer = null;
     let visibleRows = [];
@@ -108,7 +112,7 @@ const HOST: &str = r####"(() => {
     }
 
     function accountLabel(store) {
-        if (store === defaultStore) return firefox ? 'Default Firefox account' : 'This browser profile';
+        if (store === defaultStore) return firefox ? 'Default account' : 'This browser profile';
         return 'Firefox container ' + store.replace(/^firefox-container-/, '');
     }
 
@@ -133,23 +137,68 @@ const HOST: &str = r####"(() => {
     }
 
     async function refreshAccounts() {
-        const previous = account.value || navigation.get('account');
-        const [all, stored, containers] = await Promise.all([
-            tabs(), invoke('localGet',[accountKey]),
-            firefox ? invoke('containerQuery',{}).catch(()=>[]) : []
+        const [stored, containers] = await Promise.all([
+            invoke('localGet',[selectedAccountKey]),
+            firefox ? invoke('containerQuery',{}).catch(()=>null) : []
         ]);
-        const names = new Map(containers.map(container => [container.cookieStoreId, container.name]));
-        const stores = new Set([defaultStore,...names.keys()]);
-        if(firefox && /^firefox-container-\d+$/.test(navigation.get('account') || '')) stores.add(navigation.get('account'));
-        const savedStores = stored?.[accountKey];
-        if (Array.isArray(savedStores)) for (const store of savedStores) stores.add(store);
-        for (const tab of all) {
-            try {
-                if (!tab.incognito && storeOf(tab) && engine.providerHost(new URL(tab.url).hostname) === 1) stores.add(storeOf(tab));
-            } catch {}
+        const previous = account.value || navigation.get('account') || stored?.[selectedAccountKey];
+        const names = new Map((containers || []).filter(container => isContainerStore(container.cookieStoreId))
+            .map(container => [container.cookieStoreId, container.name]));
+        const stores = new Set([defaultStore]);
+        if (firefox) {
+            for (const [store,name] of names) {
+                if (typeof name === 'string' && /^ChatGPT Lite [1-9]\d*$/.test(name)) stores.add(store);
+            }
+            // Preserve an explicitly routed conversation's original container rather
+            // than silently opening it under the default account. Never enumerate
+            // unrelated Firefox containers in an ordinary Lite workspace.
+            const routed = navigation.get('account');
+            if (isContainerStore(routed) && (names.has(routed) || containers === null)) stores.add(routed);
+            if (containers === null && isContainerStore(previous) && accountStores.has(previous)) stores.add(previous);
         }
-        account.replaceChildren(...Array.from(stores, store => new Option(names.get(store) || accountLabel(store), store)));
+        accountStores = stores;
+        account.replaceChildren(...Array.from(stores, store => new Option(
+            store === defaultStore ? accountLabel(store) : names.get(store) || accountLabel(store), store)));
         account.value = stores.has(previous) ? previous : defaultStore;
+        el('add-account').hidden = !firefox;
+        el('account-help').textContent = !firefox ? 'Use a separate browser profile for another account.'
+            : containers === null ? 'Firefox containers are unavailable. Check container permissions.'
+            : 'Each added account has its own Firefox session.';
+    }
+
+    async function loginAccount() {
+        const store = account.value;
+        if (!accountStores.has(store)) throw new Error('Select an available account first.');
+        await createTab('https://chatgpt.com/auth/login',true,store);
+        status('Log in on the ChatGPT tab, then return here and refresh chats.');
+    }
+
+    async function switchAccount() {
+        if (!accountStores.has(account.value)) throw new Error('Select an available account first.');
+        await invoke('localSet',{[selectedAccountKey]:account.value});
+        conversation.value = '';
+        el('chat-search').value = '';
+        visibleRows = [];
+        pinnedIds = new Set();
+        await importHistory(true);
+    }
+
+    async function addAccount() {
+        if (!firefox) throw new Error('Use a separate browser profile for another account.');
+        const containers = await invoke('containerQuery',{});
+        const names = new Set(containers.map(container => container.name));
+        let number = 1;
+        while (names.has(containerPrefix + number)) number++;
+        const created = await invoke('containerCreate',{
+            name:containerPrefix + number, color:'blue', icon:'circle'
+        });
+        const store = created?.cookieStoreId;
+        if (!isContainerStore(store)) throw new Error('Firefox did not return a valid new container.');
+        await refreshAccounts();
+        if (!accountStores.has(store)) throw new Error('The new container is unavailable. Reopen Lite and try again.');
+        account.value = store;
+        await switchAccount();
+        await loginAccount();
     }
 
     async function render() {
@@ -610,13 +659,9 @@ const HOST: &str = r####"(() => {
         el('open').onclick = () => run(async () => { await openConversation(true); await renderUsage(); });
         el('unload').onclick = () => run(unload);
         el('usage-refresh').onclick = () => run(renderUsage);
-        account.onchange = () => run(async () => {
-            conversation.value = '';
-            el('chat-search').value = '';
-            visibleRows = [];
-            pinnedIds = new Set();
-            await importHistory(true);
-        });
+        el('add-account').onclick = () => run(addAccount);
+        el('login-account').onclick = () => run(loginAccount);
+        account.onchange = () => run(switchAccount);
         el('queue').onsubmit = event => { event.preventDefault(); run(enqueue); };
         chrome.storage.onChanged.addListener((changes, area) => {
             if (area === 'sync' && changes[engine.extensionKey]) {
