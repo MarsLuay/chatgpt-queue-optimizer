@@ -240,6 +240,24 @@ const HOST: &str = r####"(() => {
             : 'Each added account has its own Firefox session.';
     }
 
+    // Native ChatGPT feature pages use the selected browser session, never
+    // another container's existing tab. Keep the full site available.
+    async function openNativePage(path, label) {
+        const store = account.value;
+        if (!accountStores.has(store)) throw new Error('Select an available account first.');
+        const existing = (await tabs()).find(tab => {
+            if (!tab || tab.incognito || storeOf(tab)!==store) return false;
+            try {
+                const url = new URL(tab.url || '');
+                return url.origin==='https://chatgpt.com' &&
+                    url.pathname.replace(/\/$/,'')===path;
+            } catch { return false; }
+        });
+        if (existing) await invoke('tabUpdate',existing.id,{active:true});
+        else await createTab('https://chatgpt.com'+path,true,store);
+        status('Opened ChatGPT '+label+' for the selected account.');
+    }
+
     async function loginAccount() {
         const store = account.value;
         if (!accountStores.has(store)) throw new Error('Select an available account first.');
@@ -736,20 +754,8 @@ const HOST: &str = r####"(() => {
         if (enabled) status('');
         el('home').onclick = () => run(async () => { await createTab('https://chatgpt.com/',true,account.value); status('Opened ChatGPT. Refresh usage after the page loads.'); });
         el('refresh').onclick = () => run(importHistory);
-        el('scheduled-tasks').onclick = () => run(async () => {
-            const store = account.value;
-            if (!accountStores.has(store)) throw new Error('Select an available account first.');
-            const existing = (await tabs()).find(tab => {
-                if (!tab || tab.incognito || storeOf(tab)!==store) return false;
-                try {
-                    const url = new URL(tab.url || '');
-                    return url.origin==='https://chatgpt.com' && /^\/schedules\/?$/.test(url.pathname);
-                } catch { return false; }
-            });
-            if (existing) await invoke('tabUpdate',existing.id,{active:true});
-            else await createTab('https://chatgpt.com/schedules',true,store);
-            status('Opened ChatGPT Scheduled tasks for the selected account.');
-        });
+        el('scheduled-tasks').onclick = () => run(() => openNativePage('/schedules','Scheduled tasks'));
+        el('dots').onclick = () => run(() => openNativePage('/dots','Dots'));
         el('chat-search').oninput = renderSidebar;
         el('pin').onclick = () => run(togglePin);
         el('open').onclick = () => run(async () => { await openConversation(true); await renderUsage(); });

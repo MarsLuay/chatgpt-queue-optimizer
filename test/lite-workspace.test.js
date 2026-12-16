@@ -223,6 +223,26 @@ test('Lite imports and queues only within the selected Firefox container', async
         await el('scheduled-tasks').onclick();
         assert.equal(opened.at(-1).cookieStoreId, added);
         assert.equal(new URL(opened.at(-1).url).pathname, '/schedules');
+        await el('dots').onclick();
+        assert.equal(opened.at(-1).cookieStoreId, added);
+        assert.equal(new URL(opened.at(-1).url).origin, 'https://chatgpt.com');
+        assert.equal(new URL(opened.at(-1).url).pathname, '/dots');
+        assert.equal(new URL(opened.at(-1).url).searchParams.get('cpo-full-site'), '1');
+        const otherDots = opened.at(-1);
+        all.push(otherDots);
+        account.value = accountB;
+        await account.onchange();
+        await el('dots').onclick();
+        assert.equal(opened.at(-1).cookieStoreId, accountB);
+        assert.equal(new URL(opened.at(-1).url).pathname, '/dots');
+        const existingDots = {...opened.at(-1), url:'https://chatgpt.com/dots/'};
+        all.push(existingDots);
+        const before = opened.length;
+        await el('dots').onclick();
+        assert.equal(opened.length,before);
+        assert.equal(opened.at(-1).active,true);
+        assert.ok(fs.readFileSync(path.join(root,'lite.html'),'utf8').indexOf('id="scheduled-tasks"') <
+            fs.readFileSync(path.join(root,'lite.html'),'utf8').indexOf('id="dots"'));
     } finally {
         globalThis.CpoBrowserApi = oldApi;
     }
